@@ -289,7 +289,7 @@ vec3 composite(vec3 color, vec3 ray_origin, vec3 ray_direction, float surface, f
 		float distance_to_cloud = cloud_distance(result.x, result_b.y);
 		// The direct light (the raymarch's, every light's) and the sky irradiance at the cloud as
 		// an average radiance.
-		vec3 sky_light = atmosphere.solar_irradiance * params.radiance_scale * vec3(0.04, 0.06, 0.1); // Plain sky radiance: without the atmosphere, the clouds' sky light as a fraction of the sun's irradiance, about a clear midday sky. Each channel 0.02-0.15, blue highest.
+		vec3 sky_light = atmosphere.solar_irradiance * params.radiance_scale * PLAIN_SKY_LIGHT;
 		if (ATMOSPHERE_ENABLED) {
 			vec3 point = atmosphere_position(ray_origin + ray_direction * distance_to_cloud);
 			float r = length(point);
@@ -297,7 +297,9 @@ vec3 composite(vec3 color, vec3 ray_origin, vec3 ray_direction, float surface, f
 					* sky_settings.atmosphere_tint;
 		}
 		// Tinted after the accumulation, so a change shows at once.
-		vec3 cloud_color = (result.yzw + (result_b.x * params.ambient_color + result_b.z * params.ground_color) * sky_light * params.ambient_energy)
+		// Negative omni lights make the direct light negative where they take away from the ambient
+		// too. The raymarch stops each sample at black; this catches what rounding leaves.
+		vec3 cloud_color = max(result.yzw + (result_b.x * params.ambient_color + result_b.z * params.ground_color) * sky_light * params.ambient_energy, vec3(0.0))
 				* sky_settings.cloud_tint;
 		// The air in front of the cloud is in its shadow looking towards the sun, so its glow is
 		// blocked by the cloud's opacity too.

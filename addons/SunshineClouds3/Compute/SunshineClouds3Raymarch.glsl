@@ -49,8 +49,9 @@ layout(set = 0, binding = 26, std140) uniform Lights {
 	vec4 directional[MAX_DIRECTIONAL_LIGHTS * 2]; // 16
 	// 3 per point: the omni lights, then the effectors right after them. Omni light: position
 	// (xyz), range (w); radiance (rgb), attenuation exponent (w); shadow samples (x), first shadow
-	// step (y). Effector: position (xyz), radius (w); coverage added at its centre (x), 1 / the
-	// width of its fade (y).
+	// step (y). Negative lights' radiance is negative. Effector: position (xyz), bounding radius
+	// (w); coverage added at its centre (x), 1 / the width of its fade (y), radius (z); its capsule
+	// axis (xyz, zero for a sphere), half the length of its axis segment (w, zero for a sphere).
 	vec4 points[24 * 3]; // 144. 24 points: must equal SunshineClouds3.gd's MAX_OMNI_LIGHTS + MAX_EFFECTORS, at most 32 (one bit each).
 } lights;
 
@@ -59,8 +60,22 @@ uint point_bits(int first, int count) {
 	return ((1u << uint(count)) - 1u) << uint(first);
 }
 
-// The points from first (count of them) whose sphere a ray's stretch from t0 to t1 passes through,
-// as bits by index.
+// Whether a ray's stretch from t0 to t1 passes within radius of a segment: centre, unit axis (xyz)
+// and half length (w). The closest points of two segments (Ericson, Real-Time Collision Detection 5.1.9).
+bool passes_capsule(vec3 origin, vec3 direction, float t0, float t1, vec3 centre, vec4 segment, float radius) {
+	vec3 offset = origin - centre;
+	float b = dot(direction, segment.xyz);
+	float d = dot(direction, offset);
+	float e = dot(segment.xyz, offset);
+	float denominator = 1.0 - b * b;
+	float t = denominator > 1e-5 ? clamp((b * e - d) / denominator, t0, t1) : t0;
+	float along = clamp(b * t + e, -segment.w, segment.w);
+	t = clamp(b * along - d, t0, t1);
+	return distance(offset + direction * t, segment.xyz * along) < radius;
+}
+
+// The points from first (count of them) whose sphere, or capsule, a ray's stretch from t0 to t1
+// passes through, as bits by index.
 uint points_along(vec3 origin, vec3 direction, float t0, float t1, int first, int count) {
 	uint mask = 0u;
 	if (t0 < t1) {
@@ -68,7 +83,11 @@ uint points_along(vec3 origin, vec3 direction, float t0, float t1, int first, in
 			vec4 sphere = lights.points[i * 3];
 			float closest = clamp(dot(sphere.xyz - origin, direction), t0, t1);
 			if (distance(origin + direction * closest, sphere.xyz) < sphere.w) {
-				mask |= 1u << uint(i);
+				// A capsule's bounding sphere is mostly empty. Zero length for spheres and omni lights.
+				vec4 segment = lights.points[i * 3 + 2];
+				if (segment.w <= 0.0 || passes_capsule(origin, direction, t0, t1, sphere.xyz, segment, lights.points[i * 3 + 1].z)) {
+					mask |= 1u << uint(i);
+				}
 			}
 		}
 	}
@@ -78,18 +97,72 @@ uint points_along(vec3 origin, vec3 direction, float t0, float t1, int first, in
 // The effectors sample_density() applies: those along the ray being marched.
 uint effector_mask = 0u;
 
-// Coverage the effectors in effector_mask add at p: each its strength, fading out to its radius.
+// Coverage the effectors in effector_mask add at p: each its strength, fading out to its radius
+// from its centre (a sphere) or its axis segment (a capsule).
 float effector_coverage(vec3 p) {
 	float total = 0.0;
 	for (uint mask = effector_mask; mask != 0u; mask &= mask - 1u) {
 		int i = findLSB(mask);
-		vec4 sphere = lights.points[i * 3];
-		vec2 shape = lights.points[i * 3 + 1].xy;
-		float fade = clamp((sphere.w - distance(p, sphere.xyz)) * shape.y, 0.0, 1.0);
+		vec3 centre = lights.points[i * 3].xyz;
+		vec3 shape = lights.points[i * 3 + 1].xyz;
+		vec4 segment = lights.points[i * 3 + 2];
+		vec3 offset = p - centre;
+		// The nearest point on its axis segment (its centre, for a sphere).
+		float along = clamp(dot(offset, segment.xyz), -segment.w, segment.w);
+		float fade = clamp((shape.z - length(offset - segment.xyz * along)) * shape.y, 0.0, 1.0);
 		total += shape.x * fade * fade * (3.0 - 2.0 * fade);
 	}
 	return total;
 }
+
+#ifdef RAYMARCH
+// The empty space map (SunshineClouds3EmptySpace.glsl): boxes of cells around the camera, finest first, each cell
+// holding a distance (m) with certainly no cloud, effectors aside. Must match SunshineClouds3.gd's
+// EMPTY_LEVELS and EMPTY_LEVEL_SIZE.
+#define EMPTY_LEVELS 4
+const ivec3 EMPTY_LEVEL_SIZE = ivec3(128, 64, 128);
+layout(set = 0, binding = 34, std140) uniform EmptySpace {
+	// Per level: lowest corner (xyz), whether it's in use (w); cell size (xyz).
+	vec4 levels[EMPTY_LEVELS * 2];
+	bool enabled; // 128
+} empty_space;
+layout(set = 0, binding = 35) uniform sampler3D empty_space_texture;
+
+// How far a ray at p can go along its direction without passing cloud: 0 where that isn't known.
+// inverse_direction is 1 / direction. cell_width is the width of the map's cells there.
+float clear_distance(vec3 p, vec3 inverse_direction, out float cell_width) {
+	cell_width = 0.0;
+	for (int i = 0; i < EMPTY_LEVELS; i++) {
+		if (empty_space.levels[i * 2].w == 0.0) {
+			continue;
+		}
+		vec3 cell_size = empty_space.levels[i * 2 + 1].xyz;
+		vec3 local = p - empty_space.levels[i * 2].xyz;
+		ivec3 cell = ivec3(floor(local / cell_size));
+		if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, EMPTY_LEVEL_SIZE))) {
+			continue;
+		}
+		cell_width = cell_size.x;
+		float clear = texelFetch(empty_space_texture, cell + ivec3(0, 0, i * EMPTY_LEVEL_SIZE.z), 0).r;
+		// Not out of the box: the map doesn't know what's past it.
+		vec3 to_side = max(-local * inverse_direction, (vec3(EMPTY_LEVEL_SIZE) * cell_size - local) * inverse_direction);
+		clear = min(clear, min(to_side.x, min(to_side.y, to_side.z)));
+		// Effectors that add cloud, up to their surface.
+		for (uint mask = effector_mask; mask != 0u && clear > 0.0; mask &= mask - 1u) {
+			int l = findLSB(mask);
+			vec4 shape = lights.points[l * 3 + 1];
+			if (shape.x > 0.0) {
+				vec4 segment = lights.points[l * 3 + 2];
+				vec3 offset = p - lights.points[l * 3].xyz;
+				float along = clamp(dot(offset, segment.xyz), -segment.w, segment.w);
+				clear = min(clear, length(offset - segment.xyz * along) - shape.z);
+			}
+		}
+		return max(clear, 0.0);
+	}
+	return 0.0;
+}
+#endif
 
 // Cloud density (0..1) of one layer at p (at height, planet_height(p)), inside it, with
 // added_coverage (the effectors') on its coverage. apply_curl warps p by the curl noise (view
@@ -98,7 +171,10 @@ float sample_layer_density(vec3 p, float height, int index, bool apply_curl, flo
 		out float coverage) {
 	CloudLayer layer = cloud_layers.layers[index];
 	height_fraction = clamp((height - layer.cloud_floor) / (layer.cloud_ceiling - layer.cloud_floor), 0.0, 1.0);
-	vec2 profile_uv = vec2((height_fraction * (profile_size.x - 1.0) + 0.5) / profile_size.x, (float(index) + 0.5) / profile_size.y);
+	// Inverted: the profile runs from the ceiling down, so the base sits at the top and the cloud
+	// hangs from it. height_fraction stays up from the floor: the lighting it drives is the sun's.
+	float shape_fraction = layer.inverted != 0.0 ? 1.0 - height_fraction : height_fraction;
+	vec2 profile_uv = vec2((shape_fraction * (profile_size.x - 1.0) + 0.5) / profile_size.x, (float(index) + 0.5) / profile_size.y);
 	vec4 profile = textureLod(profile_texture, profile_uv, 0.0);
 	// cloud_coverage pushes the coverage noise: 1 = full, 0.5 = the noise as is, 0 = none.
 	// coverage_noise_strength fills its gaps towards a uniform cloud_coverage, so at 1 the noise
@@ -319,6 +395,17 @@ layout(set = 0, binding = 17) uniform sampler2D history_b_texture;
 #include "atmosphere/AtmosphereParameters.glslinc"
 #include "atmosphere/AtmosphereFunctions.glslinc"
 layout(set = 0, binding = 10) uniform sampler2D transmittance_texture;
+layout(set = 0, binding = 12) uniform sampler2D irradiance_texture;
+
+// The light the resolve adds to a cloud sample at point (atmosphere_position()) as its ambient:
+// what negative lights can take away on top of the direct light.
+vec3 ambient_radiance(vec3 point, float r, vec2 ambient_scattering) {
+	vec3 sky_light = lights.atmosphere_enabled
+			? GetIrradiance(ATMOSPHERE, irradiance_texture, r, dot(point, params.sun_direction) / r) / PI * params.ambient_tint
+			: ATMOSPHERE.solar_irradiance * PLAIN_SKY_LIGHT;
+	return (ambient_scattering.x * params.ambient_color + ambient_scattering.y * params.ground_color) * sky_light
+			* params.radiance_scale * params.ambient_energy;
+}
 
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
@@ -423,50 +510,81 @@ void main() {
 	// Marching at cloud_step_size since a sample found cloud, and the empty samples since.
 	bool in_cloud = false;
 	int empty_samples = 0;
-	for (int i = 0; i < params.max_steps && t < t_end; i++) {
-		// How far the ray stays inside the layers it's in; outside them all, skip to the next one.
-		float span_end = -1.0;
-		float next_enter = 1e30;
-		for (int l = 0; l < LAYER_COUNT * 2; l++) {
-			if (layer_enter[l] <= t && t < layer_exit[l]) {
-				span_end = max(span_end, layer_exit[l]);
-			} else if (layer_enter[l] > t) {
-				next_enter = min(next_enter, layer_enter[l]);
-			}
-		}
-		if (span_end < 0.0) {
-			if (next_enter >= t_end) {
-				break;
-			}
-			t = next_enter;
-			in_cloud = false;
-			continue;
-		}
-		// Distance based step (Nubis Evolved).
-		float coarse_step = clamp(params.near_step_size + params.far_step_size_offset * t / params.step_adjustment_distance, params.near_step_size, params.near_step_size + params.far_step_size_offset);
-		float step_size = min(in_cloud ? min(params.cloud_step_size, coarse_step) : coarse_step, span_end - t);
-		float sample_t = t + step_size * jitter.x;
-		vec3 p = ray_origin + ray_direction * sample_t;
-
+	int steps = 0;
+	// Where to look at the empty space map next.
+	float next_lookup = 0.0;
+	vec3 inverse_direction = 1.0 / mix(ray_direction, vec3(1e-9), lessThan(abs(ray_direction), vec3(1e-9)));
+	while (true) {
+		// To the next sample holding cloud, in a loop of its own: the GPU runs neighbouring rays
+		// together, and this way they all get to one before any is lit, which is the expensive part.
+		bool found = false;
+		float step_size;
+		float sample_t;
+		vec3 p;
 		float dimensional_profile;
 		float height_fraction;
 		float coverage;
-		float extinction = sample_density(p, true, dimensional_profile, height_fraction, coverage);
-		if (!in_cloud && extinction > 0.0) {
-			in_cloud = true;
-			empty_samples = 0;
-			if (step_size > params.cloud_step_size) {
-				// Found cloud with a coarse step: march this step again at the cloud step size.
+		float extinction;
+		while (steps < params.max_steps && t < t_end) {
+			steps++;
+			// How far the ray stays inside the layers it's in; outside them all, skip to the next one.
+			float span_end = -1.0;
+			float next_enter = 1e30;
+			for (int l = 0; l < LAYER_COUNT * 2; l++) {
+				if (layer_enter[l] <= t && t < layer_exit[l]) {
+					span_end = max(span_end, layer_exit[l]);
+				} else if (layer_enter[l] > t) {
+					next_enter = min(next_enter, layer_enter[l]);
+				}
+			}
+			if (span_end < 0.0) {
+				if (next_enter >= t_end) {
+					break;
+				}
+				t = next_enter;
+				in_cloud = false;
 				continue;
 			}
-		}
-		t += step_size;
-		if (extinction <= 0.0) {
-			empty_samples++;
-			if (empty_samples >= params.cloud_exit_steps) {
-				in_cloud = false;
+			// Distance based step (Nubis Evolved).
+			float coarse_step = clamp(params.near_step_size + params.far_step_size_offset * t / params.step_adjustment_distance, params.near_step_size, params.near_step_size + params.far_step_size_offset);
+			step_size = min(in_cloud ? min(params.cloud_step_size, coarse_step) : coarse_step, span_end - t);
+			if (empty_space.enabled && t >= next_lookup && (!in_cloud || empty_samples > 0)) {
+				// Clear air further than a step: jump to where cloud could start, or out of the layers.
+				float cell_width;
+				float clear = clear_distance(ray_origin + ray_direction * t, inverse_direction, cell_width);
+				if (clear > step_size) {
+					t = min(t + clear, span_end);
+					in_cloud = false;
+					continue;
+				}
+				// Cloud may be near: step a while before looking again.
+				next_lookup = t + max(clear, cell_width);
 			}
-			continue;
+			sample_t = t + step_size * jitter.x;
+			p = ray_origin + ray_direction * sample_t;
+
+			extinction = sample_density(p, true, dimensional_profile, height_fraction, coverage);
+			if (!in_cloud && extinction > 0.0) {
+				in_cloud = true;
+				empty_samples = 0;
+				if (step_size > params.cloud_step_size) {
+					// Found cloud with a coarse step: march this step again at the cloud step size.
+					continue;
+				}
+			}
+			t += step_size;
+			if (extinction <= 0.0) {
+				empty_samples++;
+				if (empty_samples >= params.cloud_exit_steps) {
+					in_cloud = false;
+				}
+				continue;
+			}
+			found = true;
+			break;
+		}
+		if (!found) {
+			break;
 		}
 		empty_samples = 0;
 
@@ -500,6 +618,7 @@ void main() {
 				continue;
 			}
 			vec3 direction = to_light / max(light_distance, 1e-3);
+			// Negative lights (radiance below zero) take their light away, down to black (below).
 			float attenuated_light = light_transmittance(p, direction, min(light_distance, params.light_march_distance), layers_floor, layers_ceiling, light_jitter,
 					int(shadow.x), shadow.y);
 			light_jitter = fract(light_jitter + 0.61803398875);
@@ -515,6 +634,11 @@ void main() {
 		}
 
 		vec2 ambient_scattering = cloud_ambient(p, extinction, dimensional_profile);
+		if (any(lessThan(light_energy, vec3(0.0)))) {
+			// Negative lights darken this sample to black at most, so what they'd take beyond that
+			// isn't taken from the clouds in front of or behind it.
+			light_energy = max(light_energy, -ambient_radiance(point, r, ambient_scattering));
+		}
 
 		// This step's share of the pixel: its opacity times the transmittance in front of it.
 		float step_weight = (1.0 - exp(-extinction * step_size)) * (1.0 - light_absorption);

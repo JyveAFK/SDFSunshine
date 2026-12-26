@@ -107,8 +107,14 @@ class Lists extends VBoxContainer:
 			note.add_theme_color_override(&"font_color", EditorInterface.get_editor_theme().get_color(&"font_disabled_color", &"Editor"))
 			column.add_child(_padded_control(note))
 		elif list == "effector":
+			column.add_child(_padded(_editor(prefix + "shape", TYPE_INT, PROPERTY_HINT_ENUM, "Sphere,Capsule", "Shape",
+				"A sphere around the effector, or a capsule along its local Y axis (rotate the node to point it).")))
 			column.add_child(_padded(_editor(prefix + "radius", TYPE_FLOAT, PROPERTY_HINT_RANGE, "0,100000,1,or_greater,suffix:m", "Radius",
-				"How far it reaches, times the effector's largest scale.")))
+				"How far it reaches: a sphere's times the effector's largest scale, a capsule's times the larger of its X and Z scale.")))
+			var height := _padded(_editor(prefix + "height", TYPE_FLOAT, PROPERTY_HINT_RANGE, "0,100000,1,or_greater,suffix:m", "Height",
+				"A capsule's full length tip to tip, rounded ends included, times the effector's Y scale."))
+			height.set_meta(&"capsule_only", prefix)
+			column.add_child(height)
 			column.add_child(_padded(_editor(prefix + "strength", TYPE_FLOAT, PROPERTY_HINT_RANGE, "-1,1,0.01,or_greater,or_less", "Strength",
 				"Coverage added at its centre: 1 fills the layers, -1 clears them. Beyond either holds that out further towards the edge.")))
 			column.add_child(_padded(_editor(prefix + "falloff", TYPE_FLOAT, PROPERTY_HINT_RANGE, "0,1,0.01", "Falloff",
@@ -130,6 +136,7 @@ class Lists extends VBoxContainer:
 			# Deferred: the colour editor sets the colour back before it reports the picked one, and
 			# a refresh in between would put the old colour in its picker, so it reports nothing.
 			settings[index].changed.connect(_refresh.bind(column), CONNECT_DEFERRED)
+		_update_capsule_rows(column)
 		return box
 
 	# An option's editor, as wide as the node's beside the remove button so their columns line up.
@@ -154,10 +161,17 @@ class Lists extends VBoxContainer:
 		editor.property_changed.connect(_property_changed.bind(label, editor))
 		return editor
 
-	# Undo and redo change the settings behind the editors' backs.
+	# Undo and redo change the settings behind the editors' backs. A capsule's height shows only for
+	# a capsule.
 	func _refresh(column : Control) -> void:
 		for editor : EditorProperty in column.find_children("*", "EditorProperty", true, false):
 			editor.update_property()
+		_update_capsule_rows(column)
+
+	func _update_capsule_rows(column : Control) -> void:
+		for row in column.get_children():
+			if row.has_meta(&"capsule_only"):
+				row.visible = driver.get(String(row.get_meta(&"capsule_only")) + "shape") == CloudEffectorSettings.Shape.CAPSULE
 
 	# One undo step per change. The colour editor previews a drag by setting the colour itself, and
 	# sets it back before reporting the picked one, so the old value here is the pre-drag one.

@@ -3,9 +3,13 @@
 extends Node
 class_name SunshineClouds3Driver
 
-## Updates the effect every frame; off leaves it as it is.
+## Updates the effect every frame; off (or paused) leaves it as it is, its lights and effectors too.
 @export var update_continuously : bool = true
-@export var clouds_resource : SunshineClouds3
+@export var clouds_resource : SunshineClouds3:
+	set(value):
+		if clouds_resource != null && clouds_resource != value && is_inside_tree():
+			clouds_resource.release_lights()
+		clouds_resource = value
 ## Basically just checked to see if a sky is present in the environment before overwriting it.
 @export var world_environment : WorldEnvironment
 
@@ -97,6 +101,8 @@ var _skybox_version := -1
 
 
 func _exit_tree() -> void:
+	if clouds_resource != null:
+		clouds_resource.release_lights()
 	_release_shadow_projector()
 	_release_skybox()
 
@@ -223,7 +229,7 @@ func remove_omni_light(light : OmniLight3D) -> void:
 		notify_property_list_changed()
 
 
-## As add_directional_light(), for an effector: any Node3D, the centre of its settings' sphere (a
+## As add_directional_light(), for an effector: any Node3D, the centre of its settings' shape (a
 ## SunshineEffector uses its own settings instead, and settings are kept only for if it's swapped).
 func add_effector(effector : Node3D, settings : CloudEffectorSettings = null) -> CloudEffectorSettings:
 	if settings == null:
@@ -341,7 +347,8 @@ func _update_shadow_projector() -> void:
 			|| clouds_resource.cloud_shadow_mode != SunshineClouds3.SHADOW_MODE_PROJECTOR \
 			|| light == null || !light.is_visible_in_tree() || !is_inside_tree():
 		light = null
-	# Directional projectors (light_projector_size) aren't in stock Godot, nor drawable blits.
+	# Directional projectors (light_projector_size) aren't in stock Godot (4.8 has the drawable blits,
+	# but not these).
 	if light != null && !("light_projector" in light && "light_projector_size" in light
 			&& ClassDB.class_exists(&"DrawableTexture2D") && RenderingServer.has_method(&"texture_drawable_blit_rect")):
 		if _first_warning(null, 1): # Warning flag: engine lacks directional projectors. Each warning needs its own power of two (1, 2, 4, ...).

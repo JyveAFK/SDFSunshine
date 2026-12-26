@@ -12,13 +12,14 @@ const SHADER_PATH := "res://addons/SunshineClouds3/Compute/SunshineClouds3Raymar
 const RESOLVE_SHADER_PATH := "res://addons/SunshineClouds3/Compute/SunshineClouds3Resolve.glsl"
 const ATMOSPHERE_PRECOMPUTE_PATH := "res://addons/SunshineClouds3/Compute/atmosphere/AtmospherePrecompute.glsl"
 const MSAA_COMPOSITE_SHADER_PATH := "res://addons/SunshineClouds3/Compute/SunshineClouds3MsaaComposite.glsl"
-const DRAW_SHADER_PATHS := [SHADER_PATH, RESOLVE_SHADER_PATH, ATMOSPHERE_PRECOMPUTE_PATH, MSAA_COMPOSITE_SHADER_PATH]
+const EMPTY_SPACE_SHADER_PATH := "res://addons/SunshineClouds3/Compute/SunshineClouds3EmptySpace.glsl"
+const DRAW_SHADER_PATHS := [SHADER_PATH, RESOLVE_SHADER_PATH, ATMOSPHERE_PRECOMPUTE_PATH, MSAA_COMPOSITE_SHADER_PATH, EMPTY_SPACE_SHADER_PATH]
 
 ## I wouldn't change this, as 32 sample points per frame should be enough, and it buffers so if you go over that one frame and under it the other the ones missed will roll over.
 const MAX_SAMPLE_POINTS := 32
 const SAMPLE_BUFFER_BYTES := MAX_SAMPLE_POINTS * 16
 const SHADOW_BYTES := 208
-const PARAMS_BYTES := 384
+const PARAMS_BYTES := 416
 const ATMOSPHERE_BYTES := 304
 const SKY_BYTES := 144
 
@@ -37,6 +38,19 @@ const SHADOW_MODE_PROJECTOR := 0
 const TRANSMITTANCE_SIZE := Vector3i(256, 64, 1)
 const SCATTERING_SIZE := Vector3i(8 * 32, 128, 32)
 const IRRADIANCE_SIZE := Vector3i(64, 16, 1)
+## The empty space map's boxes around the camera, finest first, their cells per axis and the first
+## one's cell size (m); each next one's cells are EMPTY_LEVEL_STEP times larger. Must match
+## SunshineClouds3Raymarch.glsl and SunshineClouds3EmptySpace.glsl.
+const EMPTY_LEVELS := 4
+const EMPTY_LEVEL_SIZE := Vector3i(128, 64, 128)
+const EMPTY_CELL_SIZE := 40.0
+const EMPTY_LEVEL_STEP := 4.0
+const EMPTY_SPACE_BYTES := EMPTY_LEVELS * 32 + 16
+const EMPTY_SPACE_VERSIONS := ["noise_windows", "coverage_windows", "occupancy", "distance_x", "distance_y", "distance_z"]
+## Window sizes kept of the noises (1, 2, 4... cells), and their most cells per axis.
+const EMPTY_WINDOWS := 6
+const EMPTY_NOISE_CELLS := 128
+const EMPTY_COVERAGE_CELLS := 512
 const PRECOMPUTE_VERSIONS := ["transmittance", "direct_irradiance", "single_scattering", "scattering_density", "indirect_irradiance", "multiple_scattering"]
 ## Wavelengths (nm) the atmosphere is computed for, as in Bruneton's model.h.
 const ATMOSPHERE_LAMBDAS := [680.0, 550.0, 440.0]
@@ -63,6 +77,15 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 	set(value):
 		layers = value
 		_sync_layers()
+## Flips every layer's shape upside down: its profile runs from its ceiling down instead of from its
+## floor up, so the flat base sits at the top of the layer and the cloud hangs down from it. The
+## layers stay at the same heights, and the lighting still comes from the sun (tops lit, undersides
+## darker), so only the shapes flip.
+@export var invert_clouds : bool = false:
+	set(value):
+		invert_clouds = value
+		# The shadow map shows it at once too (the skybox follows the layers already).
+		shadow_keys_ready = 0
 @export_subgroup("Advanced")
 ## Used for the resolution of the profile definition, as those curves for each layer are baked into a gradient texture, this is the resolution of that texture.
 @export_range(2, 1024, 1) var profile_resolution : int = 64:
@@ -226,6 +249,10 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 @export_enum("Off:1", "Half:2", "Quarter:4", "Eighth:8") var interlace : int = 2
 ## Maximum number of raymarch steps used, the base for performance is usually controlled by this.
 @export_range(1, 4096) var max_steps : int = 600
+## Keeps a map of the clear air around the camera, so view rays jump to the next cloud instead of
+## stepping there. Only the speed changes, not the clouds: a jump stops short of anywhere cloud
+## could be. Helps most with scattered clouds. Not used with spherical_planet.
+@export var empty_space_skipping : bool = true
 ## Total distance used to sample the lighting in.
 @export_range(1.0, 100000.0, 1.0, "or_greater") var light_march_distance : float = 2000.0
 ## Each light step is this much longer than the previous one. 1 = even steps.
@@ -385,6 +412,7 @@ var skybox_shader : RID
 var skybox_blend_shader : RID
 var skybox_blend_pipeline : RID
 var sample_shader : RID
+var empty_space_shaders : Array[RID] = []
 var precompute_shaders : Array[RID] = []
 # Pipelines are created the first time they're needed (_pipeline()) and freed with their shader.
 var raymarch_pipelines : Array[RID] = []
@@ -393,6 +421,7 @@ var shadow_pipelines : Array[RID] = []
 var skybox_pipelines : Array[RID] = []
 var sample_pipelines : Array[RID] = []
 var precompute_pipelines : Array[RID] = []
+var empty_space_pipelines : Array[RID] = []
 
 var nearest_sampler : RID
 var noise_sampler : RID
@@ -413,6 +442,30 @@ var scattering_texture : RID
 var irradiance_texture : RID
 var shadow_texture : RID
 var shadow_texture_resolution := 0
+# The empty space map (_update_empty_space()): the levels stacked along z, two scratch textures
+# for making one, and the noises' highest values (see SunshineClouds3EmptySpace.glsl).
+var empty_space_buffer : RID
+var empty_space_texture : RID
+var empty_space_scratch : Array[RID] = [RID(), RID()]
+var noise_windows : RID
+var coverage_windows : RID
+var noise_windows_cells := Vector4i.ZERO
+var coverage_windows_cells := Vector4i.ZERO
+var empty_space_shifts := Vector2i.ZERO
+# What the windows were made from, and the noises whose changes are watched.
+var noise_windows_source := RID()
+var coverage_windows_source := RID()
+var watched_noises : Array[Texture] = [null, null]
+var windows_dirty := false
+# Per level: its lowest corner, cell size, how far the noise may move and the noise offsets it was
+# made with; empty = not made.
+var empty_levels : Array[Dictionary] = [{}, {}, {}, {}]
+# When each level was last made, so they take turns.
+var empty_level_frames := PackedInt64Array([-4, -3, -2, -1])
+var empty_space_key := []
+var empty_space_offsets := PackedVector3Array()
+var empty_space_bytes := PackedByteArray()
+var profile_version := 0
 # Replaced textures and the engine frame from which they're freed.
 var retired_textures : Array[RID] = []
 var retired_frames := PackedInt64Array()
@@ -492,7 +545,7 @@ var shadow_light_transform : Transform3D
 var shadow_projector_light_id := 0
 
 # The lights and effectors for the clouds: encoded on the main thread by set_lights() and
-# set_effectors() when what they depend on (their keys) changes, none without a recent call;
+# set_effectors() when what they depend on (their keys) changes, kept until release_lights();
 # uploaded on the render thread when dirty. With each directional light's instance id and direction,
 # and the one that should cast the shadows.
 var lights_mutex := Mutex.new()
@@ -506,7 +559,8 @@ var lights_dirty := true
 # Counts the lights' uploads.
 var lights_version := 0
 var uploaded_atmosphere_enabled := false
-var lights_set_msec := -100000
+# Set by release_lights(): the render thread drops the given lights and effectors.
+var lights_released := false
 var light_ids := PackedInt64Array([0, 0, 0, 0])
 var light_directions := PackedVector3Array([Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO])
 var light_id_count := 0
@@ -526,7 +580,7 @@ var atmosphere_sun_direction := Vector3.UP
 @export_storage var last_directional_radiance := PackedVector3Array()
 @export_storage var last_directional_samples := PackedInt32Array()
 @export_storage var last_sun_direction := Vector3.UP
-# Whether a driver is giving the lights (calls in the last half second), whether the directional
+# Whether a driver has given the lights (and not released them), whether the directional
 # lights are the fallback ones, and what those were encoded from.
 var lights_driven := false
 var using_fallback := true
@@ -567,6 +621,7 @@ class ViewportState:
 
 ## Queues a cloud density sample at position (world space): callable is called with
 ## (position : Vector3, density : float) a frame or two later, as SunshineClouds2's add_sample().
+## It's called on the main thread, and skipped if its object has been freed by then.
 ## density is the cloud density in 0..1 summed over the layers containing position, before each
 ## layer's density scales it.
 func add_sample(callable : Callable, position : Vector3):
@@ -603,8 +658,10 @@ func _notification(what : int) -> void:
 		nearest_sampler, noise_sampler, lut_sampler, background_sampler,
 		params_buffer, layers_buffer, shadow_buffer, sky_buffer, atmosphere_buffer, point_sample_data_buffer, lights_buffer,
 		transmittance_texture, scattering_texture, irradiance_texture, shadow_texture, shadow_keys[0], shadow_keys[1],
-		skybox_texture, skybox_keys[0], skybox_keys[1], black_texture]
+		skybox_texture, skybox_keys[0], skybox_keys[1], black_texture,
+		empty_space_buffer, empty_space_texture, empty_space_scratch[0], empty_space_scratch[1], noise_windows, coverage_windows]
 	rids.append_array(precompute_shaders)
+	rids.append_array(empty_space_shaders)
 	rids.append_array(retired_textures)
 	for rid in rids:
 		if rid.is_valid():
@@ -695,6 +752,7 @@ func _bake_profile() -> void:
 	for row in active_layers.size():
 		for x in width:
 			profile_image.set_pixel(x, row, active_layers[row].sample_profile(x / float(width - 1)))
+	profile_version += 1
 	if profile_texture && profile_texture.get_width() == width && profile_texture.get_height() == rows:
 		profile_texture.update(profile_image)
 	else:
@@ -879,6 +937,12 @@ func _initialize() -> void:
 	point_sample_data_buffer = rd.storage_buffer_create(SAMPLE_BUFFER_BYTES)
 	lights_buffer = rd.uniform_buffer_create(144 + (MAX_OMNI_LIGHTS + MAX_EFFECTORS) * 48) # Full Lights block: 144 byte header + directional lights, then 48 bytes per point (omni lights then effectors). Must match the points array size in SunshineClouds3Raymarch.glsl.
 
+	empty_space_buffer = rd.uniform_buffer_create(EMPTY_SPACE_BYTES)
+	empty_space_texture = _create_empty_space_texture(EMPTY_LEVEL_SIZE * Vector3i(1, 1, EMPTY_LEVELS), RenderingDevice.DATA_FORMAT_R16_SFLOAT)
+	for i in 2:
+		empty_space_scratch[i] = _create_empty_space_texture(EMPTY_LEVEL_SIZE, RenderingDevice.DATA_FORMAT_R16_SFLOAT)
+	empty_space_bytes.resize(EMPTY_SPACE_BYTES)
+
 	params_bytes.resize(PARAMS_BYTES)
 	layers_bytes.resize(MAX_LAYERS * LAYER_BYTES)
 	shadow_bytes.resize(SHADOW_BYTES)
@@ -900,6 +964,8 @@ func _create_shaders() -> bool:
 		_load_shader(SHADER_PATH, &"raymarch_msaa"), _load_shader(RESOLVE_SHADER_PATH, &"msaa"), _load_shader(MSAA_COMPOSITE_SHADER_PATH)]
 	for version : String in PRECOMPUTE_VERSIONS:
 		new_shaders.append(_load_shader(ATMOSPHERE_PRECOMPUTE_PATH, version))
+	for version : String in EMPTY_SPACE_VERSIONS:
+		new_shaders.append(_load_shader(EMPTY_SPACE_SHADER_PATH, version))
 	if new_shaders.has(RID()):
 		for s in new_shaders:
 			if s.is_valid():
@@ -907,7 +973,7 @@ func _create_shaders() -> bool:
 		return false
 	var new_sample_shader := _load_shader(SHADER_PATH, &"sample_points")
 	for s : RID in [shader, resolve_shader, shadow_shader, shadow_blend_shader, skybox_shader, skybox_blend_shader, sample_shader,
-			raymarch_msaa_shader, resolve_msaa_shader, msaa_composite_shader] + precompute_shaders:
+			raymarch_msaa_shader, resolve_msaa_shader, msaa_composite_shader] + precompute_shaders + empty_space_shaders:
 		if s.is_valid():
 			rd.free_rid(s)
 	shader = new_shaders[0]
@@ -922,10 +988,11 @@ func _create_shaders() -> bool:
 	resolve_msaa_shader = new_shaders[7]
 	msaa_composite_shader = new_shaders[8]
 	msaa_composite_pipelines.clear()
-	precompute_shaders = new_shaders.slice(9)
+	precompute_shaders = new_shaders.slice(9, 9 + PRECOMPUTE_VERSIONS.size())
+	empty_space_shaders = new_shaders.slice(9 + PRECOMPUTE_VERSIONS.size())
 	sample_shader = new_sample_shader
 
-	for pipelines : Array[RID] in [raymarch_pipelines, resolve_pipelines, shadow_pipelines, skybox_pipelines, sample_pipelines, precompute_pipelines]:
+	for pipelines : Array[RID] in [raymarch_pipelines, resolve_pipelines, shadow_pipelines, skybox_pipelines, sample_pipelines, precompute_pipelines, empty_space_pipelines]:
 		pipelines.clear()
 	raymarch_pipelines.resize((MAX_LAYERS + 1) * 3 * 2) # Per layer count and interlace pass, without and with MSAA.
 	resolve_pipelines.resize(4) # Atmosphere off/on, without and with MSAA.
@@ -933,6 +1000,7 @@ func _create_shaders() -> bool:
 	skybox_pipelines.resize(MAX_LAYERS + 1)
 	sample_pipelines.resize(MAX_LAYERS + 1)
 	precompute_pipelines.resize(PRECOMPUTE_VERSIONS.size())
+	empty_space_pipelines.resize(EMPTY_SPACE_VERSIONS.size())
 	return true
 
 
@@ -973,6 +1041,213 @@ func _create_atmosphere_texture(size : Vector3i, format : RenderingDevice.DataFo
 	texture_format.format = format
 	texture_format.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
 	return rd.texture_create(texture_format, RDTextureView.new())
+
+
+func _create_empty_space_texture(size : Vector3i, format : RenderingDevice.DataFormat) -> RID:
+	var texture_format := RDTextureFormat.new()
+	texture_format.texture_type = RenderingDevice.TEXTURE_TYPE_3D
+	texture_format.width = size.x
+	texture_format.height = size.y
+	texture_format.depth = size.z
+	texture_format.format = format
+	texture_format.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
+	return rd.texture_create(texture_format, RDTextureView.new())
+
+
+func _empty_space_dispatch(version : int, bindings : Array, push : PackedByteArray, groups : Vector3i) -> void:
+	var uniforms : Array[RDUniform] = []
+	uniforms.assign(bindings)
+	var list := rd.compute_list_begin()
+	rd.compute_list_bind_compute_pipeline(list, _pipeline(empty_space_pipelines, version, empty_space_shaders[version]))
+	rd.compute_list_bind_uniform_set(list, UniformSetCacheRD.get_cache(empty_space_shaders[version], 0, uniforms), 0)
+	rd.compute_list_set_push_constant(list, push, push.size())
+	rd.compute_list_dispatch(list, groups.x, groups.y, groups.z)
+	rd.compute_list_end()
+
+
+# The highest values of a noise (texels per axis) in windows of growing size: [texture, cells per
+# axis and window count, shift from texels to cells].
+func _build_windows(version : int, source : RID, texels : Vector3i, most_cells : int) -> Array:
+	var shift := 0
+	while maxi(texels.x, maxi(texels.y, texels.z)) > most_cells << shift:
+		shift += 1
+	var cells := Vector3i(ceili(texels.x / float(1 << shift)), ceili(texels.y / float(1 << shift)), ceili(texels.z / float(1 << shift)))
+	var texture := _create_empty_space_texture(cells * Vector3i(1, 1, EMPTY_WINDOWS), RenderingDevice.DATA_FORMAT_R8_UNORM)
+	var push := PackedByteArray()
+	push.resize(32)
+	for i in 3:
+		push.encode_s32(i * 4, cells[i])
+		push.encode_s32(16 + i * 4, texels[i])
+	push.encode_s32(28, shift)
+	for window in EMPTY_WINDOWS:
+		push.encode_s32(12, window)
+		_empty_space_dispatch(version, [
+			_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [nearest_sampler, source]),
+			_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 1, [texture]),
+		], push, Vector3i(ceili(cells.x / 4.0), ceili(cells.y / 4.0), ceili(cells.z / 4.0)))
+	return [texture, Vector4i(cells.x, cells.y, cells.z, EMPTY_WINDOWS), shift]
+
+
+# On the main thread: a noise that changes in place has its windows made again.
+func _watch_noises() -> void:
+	var noises : Array[Texture] = [noise_texture, coverage_noise]
+	for i in 2:
+		if watched_noises[i] == noises[i]:
+			continue
+		if watched_noises[i] && watched_noises[i].changed.is_connected(_on_noise_changed):
+			watched_noises[i].changed.disconnect(_on_noise_changed)
+		watched_noises[i] = noises[i]
+		if noises[i] && !noises[i].changed.is_connected(_on_noise_changed):
+			noises[i].changed.connect(_on_noise_changed)
+	windows_dirty = true
+
+
+func _on_noise_changed() -> void:
+	windows_dirty = true
+
+
+# Keeps the empty space map around camera_position, once a frame: levels the camera, the wind or a
+# setting has left behind are switched off, and one is made again, the one waiting longest. While one
+# is off, rays use the next or step as without the map.
+func _update_empty_space(camera_position : Vector3, frame_layers : Array[CloudLayer], noise_rid : RID, coverage_rid : RID, profile_rid : RID) -> void:
+	var layer_count := frame_layers.size()
+	if !empty_space_skipping || spherical_planet || layer_count == 0:
+		if empty_space_bytes.decode_u32(EMPTY_LEVELS * 32) != 0:
+			empty_space_bytes.fill(0)
+			rd.buffer_update(empty_space_buffer, 0, EMPTY_SPACE_BYTES, empty_space_bytes)
+			for level in empty_levels:
+				level.clear()
+		return
+
+	if watched_noises[0] != noise_texture || watched_noises[1] != coverage_noise:
+		_watch_noises.call_deferred()
+	if windows_dirty || noise_windows_source != noise_rid || coverage_windows_source != coverage_rid:
+		windows_dirty = false
+		noise_windows_source = noise_rid
+		coverage_windows_source = coverage_rid
+		for texture : RID in [noise_windows, coverage_windows]:
+			if texture.is_valid():
+				_retire(texture)
+		var noise_format := rd.texture_get_format(noise_rid)
+		var noise_result := _build_windows(0, noise_rid, Vector3i(noise_format.width, noise_format.height, noise_format.depth), EMPTY_NOISE_CELLS)
+		var coverage_format := rd.texture_get_format(coverage_rid)
+		var coverage_result := _build_windows(1, coverage_rid, Vector3i(coverage_format.width, coverage_format.height, 1), EMPTY_COVERAGE_CELLS)
+		noise_windows = noise_result[0]
+		noise_windows_cells = noise_result[1]
+		coverage_windows = coverage_result[0]
+		coverage_windows_cells = coverage_result[1]
+		empty_space_shifts = Vector2i(noise_result[2], coverage_result[2])
+		empty_space_key = []
+
+	# Everything the map depends on but the noises' offsets, which the levels leave room for.
+	var key := [profile_version, noise_stats, curl_iterations, cloud_scale, invert_clouds, coverage]
+	var offsets := PackedVector3Array()
+	var tiles := PackedFloat32Array()
+	var layers_floor := INF
+	var layers_ceiling := -INF
+	for layer in frame_layers:
+		key.append_array([layer.cloud_floor, layer.cloud_ceiling, layer.density * density > 0.0, layer.cloud_coverage, layer.noise_scale,
+			layer.coverage_noise_scale, layer.coverage_noise_strength, layer.detail_noise_scale, layer.detail_strength, layer.curl_strength])
+		offsets.append_array([layer.noise_offset, layer.detail_noise_offset, layer.coverage_noise_offset * Vector3(1.0, 0.0, 1.0)])
+		tiles.append_array([layer.noise_scale * cloud_scale, layer.detail_noise_scale * cloud_scale, layer.coverage_noise_scale * cloud_scale])
+		layers_floor = minf(layers_floor, layer.cloud_floor * cloud_scale)
+		layers_ceiling = maxf(layers_ceiling, layer.cloud_ceiling * cloud_scale)
+	if key != empty_space_key:
+		empty_space_key = key
+		for level in empty_levels:
+			level.clear()
+	# The noise's movement this frame. A jump (the first frame, a moved origin) isn't wind.
+	var frame_drift := _noise_drift(empty_space_offsets, offsets, tiles)
+	if frame_drift * (EMPTY_LEVELS + 1) > EMPTY_CELL_SIZE * pow(EMPTY_LEVEL_STEP, EMPTY_LEVELS - 1) * cloud_scale:
+		frame_drift = 0.0
+	empty_space_offsets = offsets
+
+	var rebuild := -1
+	for i in EMPTY_LEVELS:
+		var level := empty_levels[i]
+		if !level.is_empty():
+			var drift := _noise_drift(level.offsets, offsets, tiles)
+			var away := (_empty_level_origin(camera_position, level.cell, layers_floor, layers_ceiling) - Vector3(level.origin)).abs()
+			var extent : Vector3 = level.cell * Vector3(EMPTY_LEVEL_SIZE)
+			if drift > level.pad:
+				level.clear()
+			elif (level.pad == 0.0 if frame_drift == 0.0 else drift + frame_drift * (EMPTY_LEVELS + 1) <= level.pad) \
+					&& away.x < extent.x * 0.125 && away.y < extent.y * 0.125 && away.z < extent.z * 0.125:
+				continue
+		if rebuild < 0 || empty_level_frames[i] < empty_level_frames[rebuild]:
+			rebuild = i
+
+	if rebuild >= 0:
+		var size := EMPTY_CELL_SIZE * pow(EMPTY_LEVEL_STEP, rebuild) * cloud_scale
+		# Cells no taller than it takes to cover the layers.
+		var cell := Vector3(size, clampf((layers_ceiling - layers_floor) / EMPTY_LEVEL_SIZE.y, minf(EMPTY_CELL_SIZE * cloud_scale, size), size), size)
+		var origin := _empty_level_origin(camera_position, cell, layers_floor, layers_ceiling)
+		# Room for the wind until its next turn, more for the levels whose cells are large anyway.
+		var pad := 0.0 if frame_drift == 0.0 else maxf(frame_drift * (EMPTY_LEVELS + 1) * 3.0, size * 0.125)
+		var push := PackedByteArray()
+		push.resize(80)
+		_encode_vec4(push, 0, origin, pad)
+		_encode_vec4(push, 16, cell, 0.0)
+		push.encode_s32(28, rebuild)
+		for i in 4:
+			push.encode_s32(32 + i * 4, noise_windows_cells[i])
+			push.encode_s32(48 + i * 4, coverage_windows_cells[i])
+		push.encode_s32(64, empty_space_shifts.x)
+		push.encode_s32(68, empty_space_shifts.y)
+		push.encode_s32(72, layer_count)
+		rd.capture_timestamp("Sunshine Clouds Empty Space")
+		var sampler := RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+		# SunshineClouds3Common.glslinc's; nothing here reads the depth (1), which gets a texture of ours.
+		var common : Array[RDUniform] = [
+			_uniform(sampler, 1, [nearest_sampler, transmittance_texture]),
+			_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 3, [params_buffer]),
+			_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 15, [layers_buffer]),
+		]
+		_empty_space_dispatch(2, common + [
+			_uniform(sampler, 2, [noise_sampler, noise_rid]),
+			_uniform(sampler, 4, [lut_sampler, profile_rid]),
+			_uniform(sampler, 13, [noise_sampler, coverage_rid]),
+			_uniform(sampler, 5, [nearest_sampler, noise_windows]),
+			_uniform(sampler, 6, [nearest_sampler, coverage_windows]),
+			_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 7, [empty_space_scratch[0]]),
+		], push, EMPTY_LEVEL_SIZE / 4)
+		var lines := [Vector3i(EMPTY_LEVEL_SIZE.y, EMPTY_LEVEL_SIZE.z, 8), Vector3i(EMPTY_LEVEL_SIZE.x, EMPTY_LEVEL_SIZE.z, 8), Vector3i(EMPTY_LEVEL_SIZE.x, EMPTY_LEVEL_SIZE.y, 8)]
+		for axis in 3:
+			_empty_space_dispatch(3 + axis, common + [
+				_uniform(sampler, 5, [nearest_sampler, empty_space_scratch[axis % 2]]),
+				_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 7, [empty_space_texture if axis == 2 else empty_space_scratch[1 - axis]]),
+			], push, lines[axis] / 8)
+		empty_level_frames[rebuild] = Engine.get_frames_drawn()
+		empty_levels[rebuild] = {origin = origin, cell = cell, pad = pad, offsets = offsets}
+
+	empty_space_bytes.fill(0)
+	for i in EMPTY_LEVELS:
+		if !empty_levels[i].is_empty():
+			_encode_vec4(empty_space_bytes, i * 32, empty_levels[i].origin, 1.0)
+			_encode_vec4(empty_space_bytes, i * 32 + 16, empty_levels[i].cell, 0.0)
+	empty_space_bytes.encode_u32(EMPTY_LEVELS * 32, 1)
+	rd.buffer_update(empty_space_buffer, 0, EMPTY_SPACE_BYTES, empty_space_bytes)
+
+
+# Where a level's lowest corner goes: around the camera, but not spent above or below the layers.
+func _empty_level_origin(camera_position : Vector3, cell : Vector3, layers_floor : float, layers_ceiling : float) -> Vector3:
+	var extent := cell * Vector3(EMPTY_LEVEL_SIZE)
+	var origin := camera_position - extent * 0.5
+	origin.y = clampf(origin.y, layers_floor, maxf(layers_ceiling - extent.y, layers_floor))
+	return origin
+
+
+# The furthest any of the noises moved between two sets of offsets, along an axis; they repeat every
+# tiles[i] metres.
+func _noise_drift(from : PackedVector3Array, to : PackedVector3Array, tiles : PackedFloat32Array) -> float:
+	if from.size() != to.size():
+		return INF
+	var furthest := 0.0
+	for i in to.size():
+		var moved := to[i] - from[i]
+		for axis in 3:
+			furthest = maxf(furthest, absf(wrapf(moved[axis], -tiles[i] * 0.5, tiles[i] * 0.5)))
+	return furthest
 
 
 ## Frees a texture a few frames from now.
@@ -1030,14 +1305,15 @@ func set_shadow_projector(target : RID, target_size : Vector2i, blit_material : 
 ## light is the atmosphere's sun. The strongest directional light that may cast cloud shadows
 ## (energy faded towards the horizon as its shadows are) casts them. A SunshineOmniLight uses its
 ## own settings, and its cloud_radius as its range. Omni lights count only where their range reaches the layers, the nearest MAX_OMNI_LIGHTS to camera_position when more do. They
-## are encoded again only when what they depend on changes. Without a call for half a second there
-## are none, and the directional lights fall back (see fallback_light_elevation), as they do while
-## none of the directional lights given exist.
+## are encoded again only when what they depend on changes. Without calls (a paused game, or a
+## driver that's not updating) they stay as they are until release_lights(). After that there are
+## none, and the directional lights fall back (see fallback_light_elevation), as they do while none
+## of the directional lights given exist.
 func set_lights(directional_lights : Array[DirectionalLight3D], directional_settings : Array[CloudDirectionalLightSettings],
 		omni_lights : Array[OmniLight3D], omni_settings : Array[CloudOmniLightSettings], camera_position : Vector3) -> void:
 	var layers_span := _layers_span()
 	var key := [radiance_scale, directional_energy_multiplier, omni_energy_multiplier, cloud_shadow_horizon_fade, light_step_growth,
-		light_march_distance, layers_span, cloud_scale]
+		light_march_distance, layers_span, cloud_scale, spherical_planet, planet_center, planet_radius]
 	if omni_lights.size() > MAX_OMNI_LIGHTS:
 		# Which are the nearest moves with the camera.
 		key.append(camera_position)
@@ -1057,7 +1333,7 @@ func set_lights(directional_lights : Array[DirectionalLight3D], directional_sett
 		key.append_array([light, light.global_position, light.omni_attenuation, light.light_color, light.light_energy,
 			light.light_volumetric_fog_energy, light.light_negative, light.is_visible_in_tree(), _omni_shape(light, omni_settings, i)])
 	lights_mutex.lock()
-	lights_set_msec = Time.get_ticks_msec()
+	lights_released = false
 	lights_driven = true
 	if key != lights_key:
 		lights_key = key
@@ -1069,11 +1345,11 @@ func set_lights(directional_lights : Array[DirectionalLight3D], directional_sett
 
 ## Called by SunshineClouds3Driver every frame (main thread), with set_lights(): the effectors on the
 ## clouds, each with its settings at the same index (defaults where there are none; a SunshineEffector
-## uses its own). Each one's radius is scaled by its largest scale. They count only where their radius
-## reaches the layers, the nearest MAX_EFFECTORS to camera_position when more do, and follow the omni
+## uses its own). Spheres and capsules, sized by their node's scale (see _effector_shape()). They
+## count only where they reach the layers, the nearest MAX_EFFECTORS to camera_position when more do, and follow the omni
 ## lights in the Lights buffer. They are encoded again only when what they depend on changes.
 func set_effectors(effectors : Array[Node3D], effector_settings : Array[CloudEffectorSettings], camera_position : Vector3) -> void:
-	var key := [_layers_span()]
+	var key := [_layers_span(), spherical_planet, planet_center, planet_radius]
 	if effectors.size() > MAX_EFFECTORS:
 		key.append(camera_position)
 	for i in effectors.size():
@@ -1083,12 +1359,20 @@ func set_effectors(effectors : Array[Node3D], effector_settings : Array[CloudEff
 		var effector : Node3D = effectors[i]
 		key.append_array([effector, effector.global_position, effector.is_visible_in_tree(), _effector_shape(effector, effector_settings, i)])
 	lights_mutex.lock()
-	lights_set_msec = Time.get_ticks_msec()
+	lights_released = false
 	lights_driven = true
 	if key != effectors_key:
 		effectors_key = key
 		effector_count = _encode_effectors(effectors, effector_settings, camera_position, key[0])
 		lights_dirty = true
+	lights_mutex.unlock()
+
+
+## Called by SunshineClouds3Driver when it leaves the tree or moves to other clouds: drops its
+## lights and effectors, so the directional lights fall back until something gives some again.
+func release_lights() -> void:
+	lights_mutex.lock()
+	lights_released = true
 	lights_mutex.unlock()
 
 
@@ -1275,28 +1559,57 @@ func _encode_effectors(effectors : Array[Node3D], settings : Array[CloudEffector
 			continue
 		var effector := effectors[i]
 		var shape := _effector_shape(effector, settings, i)
-		if effector.is_visible_in_tree() && shape.y != 0.0 && _reaches_layers(effector.global_position, shape.x, layers_span):
-			point_scores[i] = camera_position.distance_to(effector.global_position) - shape.x
+		if effector.is_visible_in_tree() && shape[1] != 0.0 && _effector_reaches_layers(effector.global_position, shape, layers_span):
+			var segment : Vector3 = shape[4]
+			var nearest := Geometry3D.get_closest_point_to_segment(camera_position, effector.global_position - segment, effector.global_position + segment)
+			point_scores[i] = camera_position.distance_to(nearest) - shape[3]
 			reaching += 1
 	var count := mini(reaching, MAX_EFFECTORS)
 	for n in count:
 		var i := _next_point(effectors.size(), reaching > count)
 		var shape := _effector_shape(effectors[i], settings, i)
-		_encode_vec4(effector_bytes, n * 48, effectors[i].global_position, shape.x)
-		_encode_vec4(effector_bytes, 16 + n * 48, Vector3(shape.y, 1.0 / maxf(shape.x * shape.z, 0.001), 0.0), 0.0)
+		var radius : float = shape[3]
+		var segment : Vector3 = shape[4]
+		var half_length := segment.length()
+		_encode_vec4(effector_bytes, n * 48, effectors[i].global_position, shape[0])
+		_encode_vec4(effector_bytes, 16 + n * 48, Vector3(shape[1], 1.0 / maxf(radius * shape[2], 0.001), radius), 0.0)
+		_encode_vec4(effector_bytes, 32 + n * 48, segment / half_length if half_length > 0.0 else Vector3.ZERO, half_length)
 	return count
 
 
-# An effector's radius (times its largest scale), strength and falloff: a SunshineEffector's own,
-# otherwise its settings' at index (the defaults where there are none).
-func _effector_shape(effector : Node3D, settings : Array[CloudEffectorSettings], index : int) -> Vector3:
-	var scale := effector.global_transform.basis.get_scale().abs()
-	var largest := maxf(scale.x, maxf(scale.y, scale.z))
-	var sunshine_effector := effector as SunshineEffector
-	if sunshine_effector != null:
-		return Vector3(sunshine_effector.radius * largest, sunshine_effector.strength, sunshine_effector.falloff)
-	var effector_settings := settings[index] if index < settings.size() && settings[index] else default_effector_settings
-	return Vector3(effector_settings.radius * largest, effector_settings.strength, effector_settings.falloff)
+# _reaches_layers() for an _effector_shape() at position: a capsule by its own height, not its
+# bounding sphere's.
+func _effector_reaches_layers(position : Vector3, shape : Array, layers_span : Vector2) -> bool:
+	var radius : float = shape[3]
+	var segment : Vector3 = shape[4]
+	if segment == Vector3.ZERO:
+		return _reaches_layers(position, radius, layers_span)
+	# Around a spherical planet the ends are higher than the tangent through the centre, never lower.
+	var lowest := get_cloud_height(position) - absf(segment.dot(get_planet_up(position)))
+	var highest := maxf(get_cloud_height(position + segment), get_cloud_height(position - segment))
+	return radius > 0.0 && lowest - radius <= layers_span.y && highest + radius >= layers_span.x
+
+
+# An effector's shape on the clouds: [bounding radius, strength, falloff, radius, half its axis
+# segment (world space, from its centre to one end; zero for a sphere)]. A SunshineEffector's own,
+# otherwise its settings' at index (the defaults where there are none). A sphere's radius is times
+# its largest scale; a capsule's radius times the larger of its X and Z scale, its height times its
+# Y scale, along its Y axis.
+func _effector_shape(effector : Node3D, settings : Array[CloudEffectorSettings], index : int) -> Array:
+	var basis := effector.global_transform.basis
+	var scale := basis.get_scale().abs()
+	var source : Object = effector as SunshineEffector
+	if source == null:
+		source = settings[index] if index < settings.size() && settings[index] else default_effector_settings
+	var strength : float = source.strength
+	var falloff : float = source.falloff
+	if source.shape == CloudEffectorSettings.Shape.CAPSULE:
+		var radius : float = source.radius * maxf(scale.x, scale.z)
+		var half_length := maxf(source.height * 0.5 * scale.y - radius, 0.0)
+		var axis := basis.y.normalized() if scale.y > 0.0 else Vector3.UP
+		return [radius + half_length, strength, falloff, radius, axis * half_length]
+	var radius : float = source.radius * maxf(scale.x, maxf(scale.y, scale.z))
+	return [radius, strength, falloff, radius, Vector3.ZERO]
 
 
 # point_scores for size nodes, all left out (INF) until scored: distance to the camera less radius.
@@ -1584,6 +1897,7 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 			layers_bytes.encode_float(offset + 92, layer.detail_power)
 			layers_bytes.encode_float(offset + 96, layer.curl_strength * cloud_scale)
 			layers_bytes.encode_float(offset + 100, layer.density * density / cloud_scale)
+			layers_bytes.encode_float(offset + 104, 1.0 if invert_clouds else 0.0)
 		if layer_count > 0:
 			rd.buffer_update(layers_buffer, 0, layer_count * LAYER_BYTES, layers_bytes)
 		var background_basis := Basis.from_euler(background_rotation * (PI / 180.0)).inverse()
@@ -1656,8 +1970,8 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 	var sun_direction := atmosphere_sun_direction
 	if first_viewport:
 		lights_mutex.lock()
-		if lights_driven && Time.get_ticks_msec() - lights_set_msec > 500:
-			# No driver updating them: the fallback directional lights, no omni lights or effectors.
+		if lights_driven && lights_released:
+			# The driver let go of them: the fallback directional lights, no omni lights or effectors.
 			# Encoded again from scratch once calls resume.
 			lights_driven = false
 			lights_key = []
@@ -1698,6 +2012,7 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		state.raymarch_sets.resize(view_count * 2)
 		state.resolve_sets.resize(view_count * 2)
 	var parity := state.frame % 2
+	var ambient_tint := atmosphere_tint.srgb_to_linear()
 	for view in view_count:
 		var projection := scene_data.get_view_projection(view)
 		var view_projection := projection * world_to_camera
@@ -1741,12 +2056,17 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		params_bytes.encode_float(360, ambient_ground_strength)
 		params_bytes.encode_float(364, ambient_extinction_scale)
 		_encode_vec4(params_bytes, 368, Vector3(ground_color.r, ground_color.g, ground_color.b), 0.0)
+		# cam_transform is between the eyes in stereo; projection has the eye's offset in it.
+		_encode_vec4(params_bytes, 384, scene_data.get_view_eye_offset(view) if view_count > 1 else Vector3.ZERO, 0.0)
+		_encode_vec4(params_bytes, 400, Vector3(ambient_tint.r, ambient_tint.g, ambient_tint.b), 0.0)
 		rd.buffer_update(params_buffer, 0, PARAMS_BYTES, params_bytes)
 
 		var color_layer := buffers.get_color_layer(view, msaa)
 		var depth_layer := buffers.get_depth_layer(view, msaa)
 		var msaa_near := buffers.get_texture_slice(BUFFERS_CONTEXT, &"msaa_near", view, 0, 1, 1) if msaa else RID()
 		var msaa_far := buffers.get_texture_slice(BUFFERS_CONTEXT, &"msaa_far", view, 0, 1, 1) if msaa else RID()
+		if view == 0 && first_viewport:
+			_update_empty_space(cam_transform.origin, frame_layers, noise_rid, coverage_rid, profile_rid)
 		if view == 0: #TODO: Add timing offsets to make this only render every other frame or every 3rd etc, for performance modulation.
 			# The shadow map passes and point samples bind the same textures; their sets are rebuilt
 			# together. None reads the depth, so binding 1 gets a texture of ours instead of a
@@ -1963,6 +2283,7 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 					_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 8, [raymarch_texture]),
 					atmosphere_uniform,
 					transmittance_uniform,
+					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 12, [lut_sampler, irradiance_texture]),
 					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, [noise_sampler, coverage_rid]),
 					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, [noise_sampler, curl_rid]),
 					layers_uniform,
@@ -1970,6 +2291,8 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 17, [nearest_sampler, history_b]),
 					_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 26, [lights_buffer]),
 					_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 27, [raymarch_b_texture]),
+					_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 34, [empty_space_buffer]),
+					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 35, [nearest_sampler, empty_space_texture]),
 				])
 				var resolve_uniforms : Array[RDUniform] = [
 					depth,
@@ -2222,7 +2545,10 @@ func retrieve_position_queries(data : PackedByteArray):
 
 	for i in callables.size():
 		var offset := i * 16
-		callables[i].call(Vector3(data.decode_float(offset), data.decode_float(offset + 4), data.decode_float(offset + 8)), data.decode_float(offset + 12))
+		if !callables[i].is_valid():
+			continue
+		# This runs on the render thread; the callables belong to the game's nodes.
+		callables[i].call_deferred(Vector3(data.decode_float(offset), data.decode_float(offset + 4), data.decode_float(offset + 8)), data.decode_float(offset + 12))
 
 	positionQueriesEncoded = 0
 	positionQuerying = false

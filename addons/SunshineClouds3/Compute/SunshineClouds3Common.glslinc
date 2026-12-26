@@ -8,7 +8,7 @@ layout(set = 0, binding = 1) uniform sampler2DMS depth_texture;
 layout(set = 0, binding = 1) uniform sampler2D depth_texture;
 #endif
 
-// std140, 384 bytes, written every frame by SunshineClouds3.gd at the offsets noted here.
+// std140, 416 bytes, written every frame by SunshineClouds3.gd at the offsets noted here.
 layout(set = 0, binding = 3, std140) uniform Params {
 	// Per frame.
 	mat4 inv_projection; // 0
@@ -52,7 +52,13 @@ layout(set = 0, binding = 3, std140) uniform Params {
 	float ambient_ground_strength; // 360, light from below as a fraction of the sky's
 	float ambient_extinction_scale; // 364
 	vec3 ground_color; // 368, the ambient's light from below
+	vec3 eye_offset; // 384, the view's eye from the camera, in camera space (zero without stereo)
+	vec3 ambient_tint; // 400, atmosphere_tint (linear), for the raymarch's floor on negative lights
 } params;
+
+// Plain sky radiance: without the atmosphere, the clouds' sky light as a fraction of the sun's
+// irradiance, about a clear midday sky. Each channel 0.02-0.15, blue highest.
+const vec3 PLAIN_SKY_LIGHT = vec3(0.04, 0.06, 0.1);
 
 // Must match SunshineClouds3.gd's MAX_LAYERS.
 #define MAX_LAYERS 8
@@ -76,7 +82,7 @@ struct CloudLayer {
 	float detail_power; // 92
 	float curl_strength; // 96
 	float density; // 100, extinction per metre at a cloud density of 1
-	float pad1; // 104
+	float inverted; // 104, 1 = the profile runs from the ceiling down (SunshineClouds3.gd's invert_clouds)
 	float pad2; // 108
 };
 
@@ -251,7 +257,7 @@ float surface_distance(ivec2 pixel, float depth) {
 	}
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(params.screen_size);
 	vec4 scene_view = params.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
-	return length(scene_view.xyz / scene_view.w);
+	return length(scene_view.xyz / scene_view.w - params.eye_offset);
 }
 
 float surface_distance(ivec2 pixel) {
@@ -268,7 +274,7 @@ float surface_distance(ivec2 pixel) {
 	}
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(params.screen_size);
 	vec4 scene_view = params.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
-	return length(scene_view.xyz / scene_view.w);
+	return length(scene_view.xyz / scene_view.w - params.eye_offset);
 }
 #endif
 
@@ -281,11 +287,13 @@ float scene_distance(ivec2 pixel) {
 	return scene_distance(surface_distance(pixel));
 }
 
+// The ray from the view's eye through pixel. With stereo the camera is between the eyes, and
+// inv_projection (which has the eye's offset in it) gives points relative to that camera.
 void camera_ray(ivec2 pixel, out vec3 ray_origin, out vec3 ray_direction) {
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(params.screen_size);
 	vec4 far_view = params.inv_projection * vec4(uv * 2.0 - 1.0, 0.0, 1.0);
-	ray_direction = normalize(mat3(params.camera_to_world) * normalize(far_view.xyz / far_view.w));
-	ray_origin = params.camera_to_world[3].xyz;
+	ray_direction = normalize(mat3(params.camera_to_world) * normalize(far_view.xyz / far_view.w - params.eye_offset));
+	ray_origin = params.camera_to_world[3].xyz + mat3(params.camera_to_world) * params.eye_offset;
 }
 
 void camera_ray(ivec2 pixel, out vec3 ray_origin, out vec3 ray_direction, out float max_distance) {
