@@ -52,5 +52,5 @@ func _validate_property(property : Dictionary) -> void:
 
 func _ready() -> void:
 	if Engine.is_editor_hint():
-		# Basically this is a workaround to ensure this script is never pulled into a actual build as it uses editor interfaces.
+		# Loaded by path so the editor-only setup script (it uses editor interfaces) never ends up in an exported build.
 		Callable(load("res://addons/SunshineClouds3/Resources/SunshineClouds3EditorSetup.gd"), &"connect_to_driver").call_deferred(self)

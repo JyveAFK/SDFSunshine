@@ -13,6 +13,7 @@ const SEGMENTS := 64
 const HANDLE_RADIUS := 0
 const HANDLE_HEIGHT := 1
 
+# Editor: the undo/redo manager handle drags are recorded with.
 var undo_redo : EditorUndoRedoManager
 
 

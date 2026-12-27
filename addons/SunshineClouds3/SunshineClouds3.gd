@@ -13,15 +13,26 @@ const RESOLVE_SHADER_PATH := "res://addons/SunshineClouds3/Compute/SunshineCloud
 const ATMOSPHERE_PRECOMPUTE_PATH := "res://addons/SunshineClouds3/Compute/atmosphere/AtmospherePrecompute.glsl"
 const MSAA_COMPOSITE_SHADER_PATH := "res://addons/SunshineClouds3/Compute/SunshineClouds3MsaaComposite.glsl"
 const EMPTY_SPACE_SHADER_PATH := "res://addons/SunshineClouds3/Compute/SunshineClouds3EmptySpace.glsl"
-const DRAW_SHADER_PATHS := [SHADER_PATH, RESOLVE_SHADER_PATH, ATMOSPHERE_PRECOMPUTE_PATH, MSAA_COMPOSITE_SHADER_PATH, EMPTY_SPACE_SHADER_PATH]
+const REFLECTION_SHADER_PATH := "res://addons/SunshineClouds3/Compute/SunshineClouds3Reflection.glsl"
+const DRAW_SHADER_PATHS := [SHADER_PATH, RESOLVE_SHADER_PATH, ATMOSPHERE_PRECOMPUTE_PATH, MSAA_COMPOSITE_SHADER_PATH, REFLECTION_SHADER_PATH, EMPTY_SPACE_SHADER_PATH]
 
 ## I wouldn't change this, as 32 sample points per frame should be enough, and it buffers so if you go over that one frame and under it the other the ones missed will roll over.
 const MAX_SAMPLE_POINTS := 32
 const SAMPLE_BUFFER_BYTES := MAX_SAMPLE_POINTS * 16
 const SHADOW_BYTES := 208
-const PARAMS_BYTES := 416
+const PARAMS_BYTES := 544
+## Cosine to the vertical below which a light is left out of the atmosphere: Bruneton's mu_s_min
+## (102 degrees, end of twilight) less 0.03 for points up to ~200 km away, where the vertical has tilted.
+const ATMOSPHERE_LIGHT_MIN_MU := -0.238
+## Meta a SunshineClouds3Driver sets on a directional light it hid below the horizon (see
+## CloudDirectionalLightSettings.drive_light_color): the clouds and the atmosphere keep it as shown.
+const BELOW_HORIZON_META := &"_sunshine_clouds3_below_horizon"
 const ATMOSPHERE_BYTES := 304
 const SKY_BYTES := 144
+## The Heightmap block in SunshineClouds3Raymarch.glsl.
+const HEIGHTMAP_BYTES := 48
+## The raymarch shader's versions with the terrain heightmap, loaded the first time it's on.
+const HEIGHTMAP_VERSIONS : Array[StringName] = [&"raymarch_heightmap", &"raymarch_msaa_heightmap", &"shadow_map_heightmap", &"skybox_heightmap", &"sample_points_heightmap"]
 
 ## Can be changed but you will have to acocunt for it in the SunshineClouds3Common.glslinc
 const MAX_LAYERS := 8 
@@ -69,7 +80,7 @@ const MAX_OZONE_NUMBER_DENSITY := 300.0 * 2.687e20 / 15000.0
 const BUFFERS_CONTEXT := &"SunshineClouds3"
 const VIEW_TEXTURE_NAMES : Array[StringName] = [&"history_0", &"history_1", &"raymarch", &"raymarch_b", &"history_b_0", &"history_b_1"]
 const VIEW_TEXTURES := 6
-const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
+const SET_INPUT_COUNT := 9 + VIEW_TEXTURES
 
 
 @export_group("Layers")
@@ -116,14 +127,12 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 ## Scales every omni light's energy on the clouds.
 @export_range(0.0, 10.0, 0.01, "or_greater") var omni_energy_multiplier : float = 10.0
 
-## Henyey-Greenstein g of the direct light (light that reached the sample through the cloud).
-## Higher concentrates it forward: bright silver linings looking towards the light, darker looking
-## away. 0.3-0.8 suits clouds.
+## Henyey-Greenstein g of the direct light. Higher concentrates it forward: brighter silver linings
+## towards the light, darker away. 0.3-0.8 suits clouds.
 @export_range(0.01, 0.99, 0.01) var primary_phase_g : float = 0.08
 
-## Henyey-Greenstein g of the multiple scattering term (the ms_volume glow inside the cloud).
-## Bounced light has lost its direction, so keep it low: 0.0-0.3, near even in every direction,
-## lights the side facing away from the light.
+## Henyey-Greenstein g of the multiple scattering glow (ms_volume). Bounced light has lost its
+## direction, so keep it low (0.0-0.3); this lights the side facing away from the light.
 @export_range(0.01, 0.99, 0.01) var secondary_phase_g : float = 0.36
 
 ## ms_volume *= pow(attenuated_light, multiple_scattering_depth_power).
@@ -136,25 +145,21 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 @export_range(-180.0, 180.0, 0.1, "degrees") var fallback_light_azimuth : float = 30.0
 @export var fallback_light_color : Color = Color.WHITE
 @export_range(0.0, 16.0, 0.01, "or_greater") var fallback_light_energy : float = 1.0
-## Forgets the last directional lights a driver gave, so the fallback light is used until one gives
-## some again.
+## Forgets the last directional lights a driver gave; the fallback light is used until a driver gives more.
 @export_tool_button("Forget Last Lights", "Clear") var forget_last_lights_action = forget_last_lights
 
 @export_group("Ambient Scattering")
 
 @export var ambient_color : Color = Color(1.0, 0.3889187, 0.2613985)
-## Colour of the ground bounce, the density-aware ambient's light from below (ambient_color is the
-## sky's from above).
+## Ground bounce colour: the density-aware ambient's light from below (ambient_color is from above).
 @export var ground_color : Color = Color(1.0, 0.3889187, 0.2613985)
 @export_range(0.0, 10.0, 0.01, "or_greater") var ambient_energy : float = 1.0
-## 0: the ambient light follows the layer's profile only, so dark sides come out flat. 1:
-## density-aware, sky light from above and ground light from below dimmed through the cloud, so
-## dense cores darken and wisps stay lit.
+## 0: ambient follows the layer profile only (flat dark sides). 1: density-aware, sky and ground
+## light dimmed through the cloud, so dense cores darken and wisps stay lit.
 @export_range(0.0, 1.0, 0.01) var ambient_occlusion : float = 0.99
 ## Light from below as a fraction of the sky light from above, for the density-aware ambient.
 @export_range(0.0, 2.0, 0.01, "or_greater") var ambient_ground_strength : float = 0.92
-## Scales the extinction the density-aware ambient is occluded by: lower lets it reach further
-## into the cloud.
+## Scales the density-aware ambient's occluding extinction: lower reaches further into the cloud.
 @export_range(0.0, 1.0, 0.0001, "or_greater") var ambient_extinction_scale : float = 0.1861
 
 
@@ -162,10 +167,18 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 
 @export var atmosphere_enabled : bool = true
 
-## Multiplies the atmosphere's own light: the sky (not the sun's disc), the haze over the scene and
-## in front of the clouds, and the sky light on the clouds and the skybox's ground.
+## Air in the scene's shadow gives no glow around a light (no halo over a hill hiding the sun).
+## Uses the screen depth buffer, so only on-screen geometry shadows. Costs a few depth reads per
+## pixel per light.
+@export var atmosphere_glow_shadows : bool = true
+
+## Multiplies the atmosphere's own light: sky (not the sun disc), haze, and sky light on the clouds
+## and skybox ground.
 @export_color_no_alpha var atmosphere_tint : Color = Color.WHITE
 
+## Scene units per unit of precomputed atmosphere light; scales the sky, discs, haze and the
+## directional lights on the clouds alike. Each directional light also scales the atmosphere by its
+## colour * energy (see set_lights()): energy 1 is the atmosphere's sun, 0.1 a tenth of it.
 @export_range(0.0, 100.0, 0.01, "or_greater") var radiance_scale : float = 1.0
 ## World Y of the planet surface.
 @export var ground_height : float = 0.0
@@ -215,6 +228,8 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 	set(value):
 		ozone = value
 		atmosphere_changed = true
+## Angular radius of every directional light's sky disc. Below energy 1 a disc only partly covers
+## the background, so a dim moon's disc lets a moon on background_texture show through.
 @export_range(0.0001, 0.1, 0.0001, "suffix:rad") var sun_angular_radius : float = 0.0156:
 	set(value):
 		sun_angular_radius = value
@@ -225,11 +240,10 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 		atmosphere_changed = true
 
 @export_group("Spherical Planet Settings")
-## Curves the cloud layers, the atmosphere and the cloud shadows around a sphere of planet_radius
-## at planet_center: their heights become altitudes above its surface (ground_height is unused).
-## Off, they're flat along world Y, as around a planet at (0, -planet_radius, 0).
-## There are incompatablities with this feature, this stops coverage noise from working, as that is still in world space xy, recommended you disable that if you enable this feature.
-## It also stops the driving of the directional light color from being accurate as well, as when the sun is on the other side of the planet from you, it will be red when it should still be white (Or whatever you have it set to).
+## Curves the cloud layers, atmosphere and cloud shadows around a sphere of planet_radius at
+## planet_center; heights become altitudes (ground_height is unused). Off: flat along world Y.
+## Breaks coverage noise (still in flat world space), so disable that with this on. Driven light colour is
+## also wrong when the sun is on the far side of the planet (red instead of its set colour).
 @export var spherical_planet : bool = false
 ## World position of the planet's centre, with spherical_planet.
 @export var planet_center : Vector3 = Vector3(0.0, -6360000.0, 0.0)
@@ -237,49 +251,48 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 @export_group("Quality")
 ## Step size at the camera: near_step_size + far_step_size_offset * distance / step_adjustment_distance.
 @export_range(0.1, 100.0, 0.1, "or_greater") var near_step_size : float = 3.0
-## Step size added to the near step size at the maximum distance.
+## Step size added to near_step_size at step_adjustment_distance.
 @export_range(0.0, 1000.0, 0.1, "or_greater") var far_step_size_offset : float = 100.0
-## Used to modulate the point at which far_step_size_offset is fully used.
+## Distance at which far_step_size_offset is fully applied.
 @export_range(1.0, 100000.0, 1.0, "or_greater") var step_adjustment_distance : float = 6000.0
-## View step size once a ray has found cloud. Lower values get better visuals overall (less noise specifically), but it does have some performance cost and also sometimes introduces a bit of banding on the clouds.
+## View step size once a ray has found cloud. Lower is less noisy but costs performance and can band.
 @export_range(1.0, 1000.0, 0.1, "or_greater") var cloud_step_size : float = 10.0
 ## Samples in a row that find no cloud before the view ray goes back to coarse steps.
 @export_range(1, 64) var cloud_exit_steps : int = 10
-## In short, it renders a small subset of pixels based on this setting, the rest just reproject during interem frames.
+## Renders a subset of pixels each frame; the rest reproject in between.
 @export_enum("Off:1", "Half:2", "Quarter:4", "Eighth:8") var interlace : int = 2
-## Maximum number of raymarch steps used, the base for performance is usually controlled by this.
+## Maximum raymarch steps; usually the main performance control.
 @export_range(1, 4096) var max_steps : int = 600
 ## Keeps a map of the clear air around the camera, so view rays jump to the next cloud instead of
 ## stepping there. Only the speed changes, not the clouds: a jump stops short of anywhere cloud
-## could be. Helps most with scattered clouds. Not used with spherical_planet.
+## could be. Helps most with scattered clouds. Not used with spherical_planet or a
+## terrain heightmap.
 @export var empty_space_skipping : bool = true
-## Total distance used to sample the lighting in.
+## Total distance the lighting is sampled over.
 @export_range(1.0, 100000.0, 1.0, "or_greater") var light_march_distance : float = 2000.0
 ## Each light step is this much longer than the previous one. 1 = even steps.
 @export_range(1.0, 3.0, 0.01) var light_step_growth : float = 2.15
 ## Maximum distance used for the clouds.
 @export_range(100.0, 200000.0, 1.0, "or_greater") var max_distance : float = 150000.0
-## The raymarch traces one random pixel per N x N block each frame; the resolve reconstructs and
-## accumulates at full resolution.
+## Traces one random pixel per N x N block each frame; the resolve reconstructs at full resolution.
 @export_enum("Full:1", "Half:2", "Quarter:4") var raymarch_resolution : int = 2
 
 @export_group("Accumulation")
 ## Weight of the new frame when blending with the history. 1 = no accumulation.
 @export_range(0.001, 1.0, 0.001) var current_frame_weight : float = 0.1
-## Nearer than this, the history isn't moved with the wind (fading in linearly from the camera):
-## there a frame's wind is a large screen jump that ghosts across silhouettes.
+## Within this distance the history isn't moved with the wind (fading in linearly): up close the
+## wind's screen jump ghosts across silhouettes.
 @export_range(0.0, 10000.0, 1.0, "or_greater", "suffix:m") var wind_reprojection_distance : float = 500.0
 
 @export_group("Cloud Shadows")
-## Generates cloud shadow textures and applies them to the directional light strongest in the scene, if the projectors are available.
-## There is a PR open currently to implement this support, available here: https://github.com/godotengine/godot/pull/106294 you will have to build a version yourself.
+## Renders cloud shadows onto the strongest directional light.
 @export var cloud_shadows : bool = true
-## Light Projector: SunshineClouds3Driver puts the map on its directional light as a projector
-## (needs an engine build with directional light projectors and the light casting shadows). Screen
-## Space: the resolve darkens opaque surfaces instead, ambient light included. Light Projector
-## falls back to Screen Space when the projector isn't available.
+## Light Projector: the driver puts the map on its directional light as a projector (needs the light
+## casting shadows and an engine build with https://github.com/godotengine/godot/pull/106294).
+## Screen Space: the resolve darkens opaque surfaces, ambient included; also the projector fallback.
 @export_enum("Light Projector:0", "Screen Space:1") var cloud_shadow_mode : int = SHADOW_MODE_PROJECTOR
 @export_enum("512:512", "1024:1024", "2048:2048") var cloud_shadow_resolution : int = 512
+## Width of the shadowed area, centred on the camera (times cloud_scale).
 @export_range(1000.0, 512000.0, 100.0, "or_greater", "suffix:m") var cloud_shadow_extent : float = 80000.0
 @export_range(1, 64) var cloud_shadow_steps : int = 32
 @export_range(0.0, 1.0, 0.001, "or_greater") var cloud_shadow_strength : float = 0.549
@@ -288,64 +301,105 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 ## Frames between shadow map renders, blended from one to the next in between (1 = every frame).
 ## Higher saves GPU time; the shadows then trail the clouds by about this many frames.
 @export_range(1, 128) var cloud_shadow_update_interval : int = 12
+## Fraction of the way to the edge of cloud_shadow_extent where shadows start fading. 1 = no fade.
+@export_range(0.0, 1.0, 0.01) var cloud_shadow_edge_fade : float = 0.7
 @export_subgroup("Screen Space")
 @export_range(0.0, 1.0, 0.01) var screen_space_shadow_strength : float = 0.6
-@export_range(0.0, 1.0, 0.01) var screen_space_shadow_fade : float = 0.7
 
 @export_group("Background")
-## An equirectangular panorama behind the atmosphere (laid out as PanoramaSkyMaterial's): stars and
-## the like. It's seen through the air to space and behind the clouds, and fades out where the sky
-## in front of it is bright. Its colours are light in scene units, times background_color and
+## Equirectangular panorama (as PanoramaSkyMaterial) behind the atmosphere and clouds, e.g. stars.
+## Fades where the sky in front is bright. Colours are scene-unit light times background_color and
 ## background_energy. Needs atmosphere_enabled.
 @export var background_texture : Texture2D
 @export var background_color : Color = Color.WHITE
 @export_range(0.0, 16.0, 0.001, "or_greater") var background_energy : float = 1.0
-## Sky brightness (luminance, scene units) that dims the background to about a third: it fades in
-## as the sky darkens, first on the side away from the sun. At a radiance_scale of 1 a clear midday
-## zenith is about 0.06, and the sky away from a sun 3 degrees below the horizon about 0.0005.
+## Sky luminance (scene units) that dims the background to about a third. At radiance_scale 1 a
+## clear midday zenith is ~0.06, the sky away from a sun 3 degrees below the horizon ~0.0005.
 ## 0 = never fades.
 @export_range(0.0, 0.1, 0.0001, "or_greater") var background_fade_brightness : float = 0.002
-## Rotates the background (Euler angles in degrees, as Environment.sky_rotation): turn it to move
-## the stars through the night.
+## Background rotation (Euler degrees, as Environment.sky_rotation); animate to move the stars.
 @export var background_rotation : Vector3 = Vector3.ZERO
-## Scales the background in the skybox (reflections and ambient light) on top of
-## background_energy; the clouds' own sky on screen is unaffected.
+## Scales the background in the skybox only (reflections and ambient), on top of background_energy.
 @export_range(0.0, 16.0, 0.001, "or_greater") var background_skybox_energy : float = 1.0
 
 @export_group("Skybox")
-## Renders the atmosphere, the background and a coarse march of the clouds into a low resolution
-## panorama, the skybox, which a SunshineClouds3Driver with a world_environment draws that
-## environment's sky with (in the editor too): the scene's reflections and ambient light then follow
-## the atmosphere. Needs atmosphere_enabled.
+## Renders the atmosphere, background and a coarse cloud march into a low resolution panorama that a
+## SunshineClouds3Driver with a world_environment uses as its sky (editor too), so reflections and
+## ambient light follow the atmosphere. Needs atmosphere_enabled.
 @export var skybox_enabled : bool = true
-## Width of the panorama (its height is half of it).
+## Panorama width (height is half).
 @export_enum("64:64", "128:128", "256:256", "512:512", "1024:1024") var skybox_resolution : int = 64
-## The Sky's radiance_size: the resolution Godot filters the reflections and ambient light at.
+## The Sky's radiance_size: the resolution Godot filters reflections and ambient light at.
 @export_enum("32:0", "64:1", "128:2", "256:3", "512:4") var skybox_radiance_size : int = Sky.RADIANCE_SIZE_32
-## Frames between panorama renders, blended from one to the next in between (1 = every frame), as
-## cloud_shadow_update_interval. It renders again at once when the sun, the camera height or the
-## settings jump.
+## Frames between panorama renders, blended in between (1 = every frame). Re-renders at once when
+## the sun, camera height or settings jump.
 @export_range(1, 128) var skybox_update_interval : int = 32
-## Albedo of the ground below the horizon in the panorama, lit by the sun and the sky.
+## Albedo of the panorama's ground below the horizon.
 @export var skybox_ground_color : Color = Color(0.1875, 0.17620538, 0.13044626)
-## Scales the whole skybox's brightness, and so the reflections and ambient light it gives (the
-## clouds' own sky on screen is unaffected).
+## Scales the skybox's brightness, and so its reflections and ambient (not the on-screen sky).
 @export_range(0.0, 4.0, 0.01, "or_greater") var skybox_energy : float = 1.0
-## How much the clouds' coverage and density darken the whole skybox (and so the reflections and
-## ambient light): its radiance is scaled by 1 - this * (coverage + density) / 2, from Base
-## Settings. 0 = not at all.
+## How much coverage and density darken the skybox: radiance *= 1 - this * (coverage + density) / 2.
+## 0 = not at all.
 @export_range(0.0, 1.0, 0.01) var skybox_cloud_dimming : float = 0.0
+## Renders the skybox from world Y skybox_height (at the camera's X and Z) instead of from the camera.
+@export var skybox_fixed_height : bool = false
+## World Y the skybox is rendered from with skybox_fixed_height.
+@export var skybox_height : float = 0.0
 @export_subgroup("Clouds")
-## Marches the clouds into the skybox too, far coarser than on screen: even steps, no curl noise and
-## no omni lights. Off leaves the clear sky.
+## Marches the clouds into the skybox, far coarser than on screen: even steps, no curl noise or omni
+## lights. Off leaves a clear sky.
 @export var skybox_clouds : bool = true
-## Steps along each skybox ray through the layers, evenly spaced up to skybox_cloud_distance.
+## Even steps along each skybox ray up to skybox_cloud_distance.
 @export_range(1, 128) var skybox_cloud_steps : int = 4
-## Steps towards each directional light from every cloud sample (0 = lit through), over
-## light_march_distance growing by light_step_growth.
+## Light steps per cloud sample (0 = fully lit), over light_march_distance growing by light_step_growth.
 @export_range(0, 8) var skybox_cloud_light_steps : int = 2
 ## How far along a skybox ray the clouds are marched.
 @export_range(1000.0, 200000.0, 100.0, "or_greater", "suffix:m") var skybox_cloud_distance : float = 10000.0
+
+@export_group("Reflections")
+## Writes the frame's colour (with clouds) and per-pixel distance into one image each frame, for
+## screen-space reflection materials (see Resources/Shaders/SunshineClouds3SSR.gdshader).
+@export var reflections_enabled : bool = false:
+	set(value):
+		reflections_enabled = value
+		_queue_reflection_update()
+## Global shader parameter (sampler2D) the image is set as.
+@export var reflection_parameter : StringName = &"sunshine_clouds_reflection":
+	set(value):
+		reflection_parameter = value
+		_queue_reflection_update()
+## Adds reflection_parameter to Project Settings > Globals > Shader Globals, so materials reading it compile.
+@export_tool_button("Add To Project Shader Globals", "Add") var add_reflection_global_action = add_reflection_parameter_to_project
+
+@export_group("Terrain Heightmap")
+## Lifts the cloud layers over terrain
+@export var heightmap_enabled : bool = false:
+	set(value):
+		heightmap_enabled = value
+		heightmap_version += 1
+
+@export var heightmap : Texture2D:
+	set(value):
+		if heightmap && heightmap.changed.is_connected(_heightmap_changed):
+			heightmap.changed.disconnect(_heightmap_changed)
+		heightmap = value
+		if heightmap:
+			heightmap.changed.connect(_heightmap_changed)
+		heightmap_version += 1
+## X and Z: world position of the texture's (0, 0) outer corner (not the first texel's centre);
+## u runs along +X, v along +Z.
+@export var heightmap_position : Vector3 = Vector3.ZERO
+## The world size (m) the whole texture covers along X and Z.
+@export var heightmap_size : Vector2 = Vector2(10000.0, 10000.0)
+## Metres of terrain height per texel value (1 for a texture holding metres).
+@export_range(0.0, 10000.0, 0.01, "or_greater", "suffix:m") var heightmap_height_scale : float = 1000.0
+## Max terrain rise above heightmap_position.y (m); higher is clamped. Widens the march bounds, so
+## keep it close to the real maximum. 0: heightmap_height_scale (a texture holding 0..1).
+@export_range(0.0, 10000.0, 1.0, "or_greater", "suffix:m") var heightmap_max_height : float = 0.0
+## Up to this height above the terrain, layers are lifted one for one with it.
+@export_range(0.0, 10000.0, 1.0, "or_greater", "suffix:m") var heightmap_falloff_min : float = 500.0
+## From this height above the terrain there's no lift; between the two it fades out smoothly.
+@export_range(0.0, 20000.0, 1.0, "or_greater", "suffix:m") var heightmap_falloff_max : float = 2000.0
 
 @export_group("Noise Textures")
 @export_subgroup("Noise Composite")
@@ -391,30 +445,30 @@ const SET_INPUT_COUNT := 8 + VIEW_TEXTURES
 
 @export_group("Shaders")
 ## In the editor, reload the shaders when one of the addon's .glsl or .glslinc files changes.
-@export var auto_reload_shaders : bool = true
+## Off by default: the check hashes every shader file once a second (~4.6 ms on the main thread, can lag out the editor, only leave it on when changing compute things).
+@export var auto_reload_shaders : bool = false
 ## Reimports and recompiles the shaders (the editor doesn't reimport the shaders including an
 ## edited .glslinc, and the clouds keep the shaders they compiled either way).
 @export_tool_button("Reload Shaders", "Reload") var reload_shaders_action = reload_shaders
 
+# Rendering device: every GPU resource below is created on it.
 var rd : RenderingDevice
+
+# Shaders: compute shaders for each pass, including the 3D MSAA variants.
 var shader : RID
 var resolve_shader : RID
-## The versions used with 3D MSAA.
 var raymarch_msaa_shader : RID
 var resolve_msaa_shader : RID
 var msaa_composite_shader : RID
-## The MSAA composite's render pipelines (multiply, add) by framebuffer format.
-var msaa_composite_pipelines := {}
 var shadow_shader : RID
 var shadow_blend_shader : RID
-var shadow_blend_pipeline : RID
 var skybox_shader : RID
 var skybox_blend_shader : RID
-var skybox_blend_pipeline : RID
 var sample_shader : RID
 var empty_space_shaders : Array[RID] = []
 var precompute_shaders : Array[RID] = []
-# Pipelines are created the first time they're needed (_pipeline()) and freed with their shader.
+
+# Pipelines: created on first use by _pipeline(); MSAA composite pipelines keyed by framebuffer format.
 var raymarch_pipelines : Array[RID] = []
 var resolve_pipelines : Array[RID] = []
 var shadow_pipelines : Array[RID] = []
@@ -422,14 +476,18 @@ var skybox_pipelines : Array[RID] = []
 var sample_pipelines : Array[RID] = []
 var precompute_pipelines : Array[RID] = []
 var empty_space_pipelines : Array[RID] = []
+var shadow_blend_pipeline : RID
+var skybox_blend_pipeline : RID
+var msaa_composite_pipelines := {}
 
+# Samplers and fallbacks: shared samplers and a black texture bound when there's no background.
 var nearest_sampler : RID
 var noise_sampler : RID
 var lut_sampler : RID
-# Linear with mipmaps, repeating around: the background panorama.
 var background_sampler : RID
-# Bound in place of a missing background.
 var black_texture : RID
+
+# GPU buffers: uniform and storage buffers the staging bytes are uploaded into.
 var params_buffer : RID
 var layers_buffer : RID
 var shadow_buffer : RID
@@ -437,11 +495,6 @@ var sky_buffer : RID
 var atmosphere_buffer : RID
 var point_sample_data_buffer : RID
 var lights_buffer : RID
-var transmittance_texture : RID
-var scattering_texture : RID
-var irradiance_texture : RID
-var shadow_texture : RID
-var shadow_texture_resolution := 0
 # The empty space map (_update_empty_space()): the levels stacked along z, two scratch textures
 # for making one, and the noises' highest values (see SunshineClouds3EmptySpace.glsl).
 var empty_space_buffer : RID
@@ -466,35 +519,84 @@ var empty_space_key := []
 var empty_space_offsets := PackedVector3Array()
 var empty_space_bytes := PackedByteArray()
 var profile_version := 0
-# Replaced textures and the engine frame from which they're freed.
+
+# Upload staging: CPU-side bytes for the GPU buffers and push constants, sized in _initialize().
+var params_bytes := PackedByteArray()
+var layers_bytes := PackedByteArray()
+var shadow_bytes := PackedByteArray()
+var sky_bytes := PackedByteArray()
+var atmosphere_bytes := PackedByteArray()
+var sample_bytes := PackedByteArray()
+var push_bytes := PackedByteArray()
+
+# Texture retirement: replaced textures and the engine frame each is safe to free from.
 var retired_textures : Array[RID] = []
 var retired_frames := PackedInt64Array()
 
-# ViewportStates by their RenderSceneBuffersRD's instance id.
+# Per-viewport state: ViewportStates by render buffers id, the current view's textures, and the last once-per-frame run.
 var viewport_states := {}
-# The current view's VIEW_TEXTURES.
 var view_textures : Array[RID] = [RID(), RID(), RID(), RID(), RID(), RID()]
-# Work done once per engine frame, whichever viewport draws first, and the shadow map's camera.
 var last_engine_frame := -1
+
+# Atmosphere: precomputed scattering LUTs, recompute flags, and the last sky settings written.
+var transmittance_texture : RID
+var scattering_texture : RID
+var irradiance_texture : RID
+var atmosphere_changed : bool = true
+var atmosphere_precompute_pending : bool = true
+var sky_settings_key := []
+
+# Cloud layers: enabled and last-synced layers, the profile texture, and the base noise's mean and deviation.
+var active_layers : Array[CloudLayer] = []
+var synced_layers : Array[CloudLayer] = []
+var profile_texture : ImageTexture
+var profile_image : Image
+var noise_stats := Vector2(0.5, 0.25)
+var noise_stats_texture : Texture3D
+
+# Shadow map: the blended texture, two keys rendered in turn (latest, ready count, age, camera and sun), and uniform sets.
+var shadow_texture : RID
+var shadow_texture_resolution := 0
 var shadow_camera := Vector3.ZERO
-# With cloud_shadow_update_interval above 1 the map is rendered into the two keys in turn, and
-# shadow_texture is blended between them every frame.
 var shadow_keys : Array[RID] = [RID(), RID()]
-# The key rendered last, how many keys hold a map (0 to 2), frames since the last one, and the
-# camera and sun it was rendered for.
 var shadow_key := 0
 var shadow_keys_ready := 0
 var shadow_age := 0
 var shadow_key_camera := Vector3.ZERO
 var shadow_key_sun := Vector3.ZERO
-# The shadow map writing shadow_texture, key 0 and key 1.
 var shadow_sets : Array[RID] = [RID(), RID(), RID()]
 var shadow_blend_set : RID
+
+# Shadow caster: the shadow light (instance id, 0 = none), its direction, and whether it's fading out for the next one.
+var shadow_caster_id := 0
+var shadow_caster_direction := Vector3.ZERO
+var shadow_fading := false
+
+# Shadow projector: the driver's projector, blit material, light and window centre (requests cross threads under the mutex).
+var shadow_projector : RID
+var shadow_projector_size := Vector2i.ZERO
+var shadow_blit_material : RID
+var shadow_light_transform : Transform3D
+var shadow_projector_light_id := 0
+var shadow_projector_center := Vector2.ZERO
+var shadow_projector_windowed := false
+var shadow_source : Texture2DRD
+var _shadow_projector_center_request := Vector2.ZERO
+var _shadow_projector_center_mutex := Mutex.new()
+
+# Density sample sets: the point-sample uniform set and the RIDs it was last built with.
 var sample_set : RID
 var density_set_inputs := PackedInt64Array()
-# The skybox panorama, and the keys it's blended between, as the shadow map's (sizes 0
-# while it's off). The key rendered last, how many hold a panorama, frames since the last render, and
-# the camera height and up, sun and settings it was rendered for.
+
+# Density sample queries: queued by add_sample(), answered up to MAX_SAMPLE_POINTS per batch (as SunshineClouds2).
+var positionQueries : Array[Vector3] = []
+var positionQueryCallables : Array[Callable] = []
+var positionQuerying : bool = false
+var positionResetting : bool = false
+var positionQueriesEncoded : int = 0
+var position_query_mutex := Mutex.new()
+
+# Skybox: panorama blended between two keys like the shadow map, its uniform sets, and request/version tracking.
 var skybox_texture : RID
 var skybox_texture_size := Vector2i.ZERO
 var skybox_keys : Array[RID] = [RID(), RID()]
@@ -506,48 +608,33 @@ var skybox_key_up := Vector3.UP
 var skybox_key_sun := Vector3.ZERO
 var skybox_key_clouds := PackedByteArray()
 var skybox_key_lights := 0
-# The skybox render writing skybox_texture, key 0 and key 1, the blend, and the RIDs they were built with.
 var skybox_sets : Array[RID] = [RID(), RID(), RID()]
 var skybox_blend_set : RID
 var skybox_set_inputs := PackedInt64Array()
-# What SkySettings was last written from.
-var sky_settings_key := []
-# Whether the blend has reached the latest key, and a count of the skybox's changes
-# (SunshineClouds3Driver refreshes its Sky's reflections when it moves).
 var skybox_blended := false
 var skybox_version := 0
-# When a driver last asked for the skybox (request_skybox()); -1 = never.
 var skybox_requested_msec := -1
 
-# Upload staging, sized in _initialize().
-var params_bytes := PackedByteArray()
-var layers_bytes := PackedByteArray()
-var shadow_bytes := PackedByteArray()
-var sky_bytes := PackedByteArray()
-var atmosphere_bytes := PackedByteArray()
-var sample_bytes := PackedByteArray()
-var push_bytes := PackedByteArray()
+# Reflections: the image and its texture, global shader parameter, owning viewport, shaders and pipelines.
+var reflection_texture : Texture2DRD
+var reflection_global := &""
+var reflection_global_added := false
+var reflection_update_queued := false
+var reflection_rd : RID
+var reflection_size := Vector2i.ZERO
+var reflection_owner := 0
+var reflection_shaders : Array[RID] = [RID(), RID()]
+var reflection_pipelines : Array[RID] = [RID(), RID()]
+var reflection_push := PackedByteArray()
 
-var atmosphere_changed : bool = true
-var atmosphere_precompute_pending : bool = true
-var noise_stats := Vector2(0.5, 0.25)
-var noise_stats_texture : Texture3D
-var profile_texture : ImageTexture
-var profile_image : Image
-var active_layers : Array[CloudLayer] = []
-var synced_layers : Array[CloudLayer] = []
+# Terrain heightmap: shaders (loaded on first use), buffer, last uploaded bytes, and a version bumped on change.
+var heightmap_shaders : Array[RID] = []
+var heightmap_buffer : RID
+var heightmap_bytes := PackedByteArray()
+var heightmap_version := 0
+var heightmap_failed := false
 
-# The light projector the driver hands over (set_shadow_projector()).
-var shadow_projector : RID
-var shadow_projector_size := Vector2i.ZERO
-var shadow_blit_material : RID
-var shadow_light_transform : Transform3D
-var shadow_projector_light_id := 0
-
-# The lights and effectors for the clouds: encoded on the main thread by set_lights() and
-# set_effectors() when what they depend on (their keys) changes, kept until release_lights();
-# uploaded on the render thread when dirty. With each directional light's instance id and direction,
-# and the one that should cast the shadows.
+# Light and effector encoding: encoded on the main thread, uploaded on the render thread when dirty (lights_mutex).
 var lights_mutex := Mutex.new()
 var lights_bytes := PackedByteArray()
 var effector_bytes := PackedByteArray()
@@ -556,90 +643,320 @@ var effector_count := 0
 var lights_key := []
 var effectors_key := []
 var lights_dirty := true
-# Counts the lights' uploads.
 var lights_version := 0
 var uploaded_atmosphere_enabled := false
 # Set by release_lights(): the render thread drops the given lights and effectors.
 var lights_released := false
+var point_scores := PackedFloat32Array()
+
+# Directional light tracking: instance ids and directions, and the light that should cast shadows.
 var light_ids := PackedInt64Array([0, 0, 0, 0])
 var light_directions := PackedVector3Array([Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO])
 var light_id_count := 0
 var wanted_caster_id := 0
 var wanted_caster_direction := Vector3.ZERO
-var point_scores := PackedFloat32Array()
+
+# Light driving and fallback: whether a driver gave lights in the last 0.5 s, and fallback state.
+var lights_driven := false
+var using_fallback := true
+var fallback_key := []
+
+# Default settings: for lights and effectors without their own.
 var default_directional_settings := CloudDirectionalLightSettings.new()
 var default_omni_settings := CloudOmniLightSettings.new()
 var default_effector_settings := CloudEffectorSettings.new()
-# The first listed directional light's direction, which the atmosphere follows as its sun.
-var atmosphere_sun_direction := Vector3.UP
-# The last directional lights a driver gave (each one's direction, colour * energy before the
-# radiance scale and multiplier, and shadow samples) and the atmosphere's sun then, kept with the
-# effect for the fallback.
+
+# Atmosphere lights: direction and colour * energy of each, plus the render thread's per-frame copies.
+var atmosphere_light_directions := PackedVector3Array()
+var atmosphere_light_weights := PackedVector3Array()
+var frame_light_directions := PackedVector3Array()
+var frame_light_weights := PackedVector3Array()
+
+# Shader hot reload: the sources' last md5s and the next check time.
+var shader_sources_hash := ""
+var next_shader_check := 0
+
+# The last directional lights a driver gave (direction, colour * energy before radiance scale and
+# multiplier, shadow samples), saved with the effect for the fallback.
 @export_storage var has_last_directional := false
 @export_storage var last_directional_directions := PackedVector3Array()
 @export_storage var last_directional_radiance := PackedVector3Array()
 @export_storage var last_directional_samples := PackedInt32Array()
-@export_storage var last_sun_direction := Vector3.UP
-# Whether a driver has given the lights (and not released them), whether the directional
-# lights are the fallback ones, and what those were encoded from.
-var lights_driven := false
-var using_fallback := true
-var fallback_key := []
-# The light the shadow map is rendered for (instance id, 0 = none; the driver puts the projector on
-# it) and its direction, and whether its shadows are fading out for the next one.
-var shadow_caster_id := 0
-var shadow_caster_direction := Vector3.ZERO
-var shadow_fading := false
-var shadow_source : Texture2DRD
-
-# Cloud density samples, as SunshineClouds2 (same names): add_sample() queues a position and a
-# callable, a frame with no batch in flight samples up to MAX_SAMPLE_POINTS of them, and the
-# readback calls each callable in the order they were added. positionQueriesEncoded is how many
-# the batch in flight answers.
-var positionQueries : Array[Vector3] = []
-var positionQueryCallables : Array[Callable] = []
-var positionQuerying : bool = false
-var positionResetting : bool = false
-var positionQueriesEncoded : int = 0
-var position_query_mutex := Mutex.new()
-
-# The shader sources' md5s when auto_reload_shaders last looked, and when it looks next.
-var shader_sources_hash := ""
-var next_shader_check := 0
 
 
-## What the clouds keep per viewport (its textures are in its render buffers).
+## Per-viewport state (its textures live in its render buffers).
 class ViewportState:
+	# History: frame count and last view projections, for reprojection.
 	var frame := 0
 	var prev_view_projections : Array[Projection] = []
-	# Uniform sets per view and parity, rebuilt when an RID in set_inputs changes or the rendering
-	# device drops them.
+
+	# Uniform sets: per view and parity, rebuilt when set_inputs changes or the device drops them.
 	var raymarch_sets : Array[RID] = []
 	var resolve_sets : Array[RID] = []
 	var set_inputs := PackedInt64Array()
 
+	# Reflections: pixel count and last drawn frame, used to pick the viewport writing the reflection image.
+	var reflection_pixels := 0
+	var reflection_frame := -1
 
-## Queues a cloud density sample at position (world space): callable is called with
-## (position : Vector3, density : float) a frame or two later, as SunshineClouds2's add_sample().
-## It's called on the main thread, and skipped if its object has been freed by then.
-## density is the cloud density in 0..1 summed over the layers containing position, before each
-## layer's density scales it.
+
+## Queues a cloud density sample at position (world space): callable is called with (position : Vector3,
+## density : float) a frame or two later, on the main thread, unless its object has been freed by then.
+## density is 0..1, summed over the layers containing position before each layer's density scales it.
 func add_sample(callable : Callable, position : Vector3):
 	position_query_mutex.lock()
 	positionQueries.append(position)
 	positionQueryCallables.append(callable)
 	position_query_mutex.unlock()
 
-
-## Called every frame by a SunshineClouds3Driver that puts the skybox (skybox_texture) on its
-## WorldEnvironment: it's rendered only while asked for.
 func request_skybox() -> void:
 	skybox_requested_msec = Time.get_ticks_msec()
+
+func get_reflection_texture() -> Texture2DRD:
+	return reflection_texture
+
+func set_heightmap(texture : Texture2D, position : Vector3, size : Vector2, height_scale : float = 1.0, max_height : float = 0.0) -> void:
+	heightmap = texture
+	heightmap_position = position
+	heightmap_size = size
+	heightmap_height_scale = height_scale
+	heightmap_max_height = max_height
+	heightmap_enabled = true
+	heightmap_version += 1
+
+func clear_heightmap() -> void:
+	heightmap_enabled = false
+	heightmap = null
+
+func _heightmap_changed() -> void:
+	heightmap_version += 1
+
+
+func _heightmap_on() -> bool:
+	return heightmap_enabled && heightmap != null && heightmap_size.x > 0.0 && heightmap_size.y > 0.0
+
+
+## The most the terrain rises above heightmap_position.y.
+func _heightmap_max_height() -> float:
+	return heightmap_max_height if heightmap_max_height > 0.0 else maxf(heightmap_height_scale, 0.0)
+
+
+## Highest a layer from floor_height to ceiling (world heights, cloud_scale applied) reaches when
+## lifted; matches lifted_ceiling() in SunshineClouds3Raymarch.glsl.
+func _lifted_ceiling(floor_height : float, ceiling : float) -> float:
+	var terrain_top := heightmap_position.y + _heightmap_max_height()
+	return maxf(ceiling, minf(ceiling + maxf(terrain_top - floor_height, 0.0), terrain_top + maxf(heightmap_falloff_max, heightmap_falloff_min)))
+
+
+## Bindings for the _heightmap shader versions: the texture (bilinear, clamped) and Heightmap buffer.
+func _heightmap_uniforms(heightmap_rid : RID) -> Array[RDUniform]:
+	return [
+		_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 34, [lut_sampler, heightmap_rid]),
+		_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 35, [heightmap_buffer]),
+	]
+
+
+## The Heightmap block's bytes (HEIGHTMAP_BYTES).
+func _encode_heightmap(bytes : PackedByteArray) -> void:
+	var max_height := _heightmap_max_height()
+	var falloff_max := maxf(heightmap_falloff_max, heightmap_falloff_min)
+	bytes.encode_float(0, heightmap_position.x)
+	bytes.encode_float(4, heightmap_position.z)
+	bytes.encode_float(8, 1.0 / heightmap_size.x)
+	bytes.encode_float(12, 1.0 / heightmap_size.y)
+	bytes.encode_float(16, heightmap_position.y)
+	bytes.encode_float(20, heightmap_height_scale)
+	bytes.encode_float(24, max_height)
+	bytes.encode_float(28, heightmap_falloff_min)
+	bytes.encode_float(32, 1.0 / maxf(falloff_max - heightmap_falloff_min, 1e-3))
+	bytes.encode_float(36, heightmap_position.y + max_height)
+	bytes.encode_float(40, heightmap_position.y + max_height + falloff_max)
+	bytes.encode_float(44, 0.0)
+
+
+## Creates the heightmap shaders and buffer on first use (render thread). False on failure; the
+## clouds then draw without it.
+func _ensure_heightmap_resources() -> bool:
+	if !heightmap_shaders.is_empty():
+		return true
+	if heightmap_failed:
+		return false
+	var shaders : Array[RID] = []
+	for version in HEIGHTMAP_VERSIONS:
+		shaders.append(_load_shader(SHADER_PATH, version))
+	if shaders.has(RID()):
+		for s in shaders:
+			if s.is_valid():
+				rd.free_rid(s)
+		heightmap_failed = true
+		return false
+	heightmap_shaders = shaders
+	if !heightmap_buffer.is_valid():
+		heightmap_buffer = rd.uniform_buffer_create(HEIGHTMAP_BYTES)
+		# Uploaded on first use.
+		heightmap_bytes = PackedByteArray()
+	return true
+
+
+## Adds reflection_parameter to the project's shader globals as an empty sampler2D (set at run
+## time) and saves the project settings. Editor only.
+func add_reflection_parameter_to_project() -> void:
+	if reflection_parameter == &"":
+		push_warning("SunshineClouds3: reflection_parameter is empty.")
+		return
+	var setting := "shader_globals/" + String(reflection_parameter)
+	if ProjectSettings.has_setting(setting):
+		print("SunshineClouds3: %s is already a project shader global." % reflection_parameter)
+		return
+	ProjectSettings.set_setting(setting, {"type": "sampler2D", "value": ""})
+	ProjectSettings.save()
+	# Register it with the editor's RenderingServer, as the shader globals editor would.
+	if !RenderingServer.global_shader_parameter_get_list().has(reflection_parameter):
+		RenderingServer.global_shader_parameter_add(reflection_parameter, RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2D, RID())
+	reflection_global = &""
+	_update_reflection_global()
+	print("SunshineClouds3: added %s to the project's shader globals." % reflection_parameter)
+
+
+func _queue_reflection_update() -> void:
+	if !reflection_update_queued:
+		reflection_update_queued = true
+		_update_reflection_global.call_deferred()
+
+
+
+func _update_reflection_global() -> void:
+	reflection_update_queued = false
+	if RenderingServer.get_rendering_device() == null:
+		return
+	var wanted := reflection_parameter if reflections_enabled else &""
+	if wanted != reflection_global:
+		_release_reflection_global()
+	if !reflections_enabled:
+		if reflection_texture:
+			reflection_texture = null
+			RenderingServer.call_on_render_thread(_free_reflection_image)
+		return
+	if reflection_texture == null:
+		reflection_texture = Texture2DRD.new()
+		# A cleared image (distance 0: no image yet) until a viewport writes the real one.
+		RenderingServer.call_on_render_thread(_create_reflection_image.bind(Vector2i(4, 4)))
+	if wanted == &"" || wanted == reflection_global:
+		return
+	var existing := _existing_global_type(wanted)
+	if existing == "":
+		RenderingServer.global_shader_parameter_add(wanted, RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2D, reflection_texture.get_rid())
+		reflection_global_added = true
+	elif existing == "sampler2D":
+		RenderingServer.global_shader_parameter_set(wanted, reflection_texture.get_rid())
+		reflection_global_added = false
+	else:
+		push_warning("SunshineClouds3: the shader global %s is a %s, not a sampler2D; the reflection image isn't set as it." % [wanted, existing])
+		return
+	reflection_global = wanted
+
+
+func _existing_global_type(global_name : StringName) -> String:
+	var setting := "shader_globals/" + String(global_name)
+	if ProjectSettings.has_setting(setting):
+		var value : Variant = ProjectSettings.get_setting(setting)
+		return String(value.get("type", "")) if value is Dictionary else "?"
+	if Engine.is_editor_hint() && RenderingServer.global_shader_parameter_get_list().has(global_name):
+		return "sampler2D" if RenderingServer.global_shader_parameter_get_type(global_name) == RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2D else "?"
+	return ""
+
+
+func _release_reflection_global() -> void:
+	if reflection_global == &"":
+		return
+	if reflection_global_added:
+		RenderingServer.global_shader_parameter_remove(reflection_global)
+	elif _existing_global_type(reflection_global) == "sampler2D":
+		RenderingServer.global_shader_parameter_set(reflection_global, RID())
+	reflection_global = &""
+	reflection_global_added = false
+
+
+## mid_frame: called from the render callback; the Texture2DRD is repointed next frame (_point_reflection_texture).
+func _create_reflection_image(size : Vector2i, mid_frame := false) -> void:
+	if rd == null || reflection_texture == null:
+		return
+	if reflection_rd.is_valid():
+		_retire(reflection_rd)
+	var format := RDTextureFormat.new()
+	format.width = size.x
+	format.height = size.y
+	format.format = RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT
+	format.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_STORAGE_BIT \
+		| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
+	reflection_rd = rd.texture_create(format, RDTextureView.new())
+	rd.texture_clear(reflection_rd, Color(0.0, 0.0, 0.0, 0.0), 0, 1, 0, 1)
+	reflection_size = size
+	if mid_frame:
+		_point_reflection_texture.call_deferred(reflection_rd)
+	else:
+		reflection_texture.texture_rd_rid = reflection_rd
+
+
+func _point_reflection_texture(texture : RID) -> void:
+	if reflection_texture == null || texture != reflection_rd || !rd.texture_is_valid(texture):
+		return # Superseded by a newer image, or reflections were turned off.
+	reflection_texture.texture_rd_rid = texture
+
+func _free_reflection_image() -> void:
+	if reflection_rd.is_valid():
+		_retire(reflection_rd)
+	reflection_rd = RID()
+	reflection_size = Vector2i.ZERO
+	reflection_owner = 0
+
+
+func _is_reflection_owner(buffers : RenderSceneBuffersRD, state : ViewportState, size : Vector2i, engine_frame : int) -> bool:
+	state.reflection_pixels = size.x * size.y
+	state.reflection_frame = engine_frame
+	var id := buffers.get_instance_id()
+	if id != reflection_owner:
+		var owner : ViewportState = viewport_states.get(reflection_owner)
+		if owner == null || owner.reflection_frame < engine_frame - 1 || state.reflection_pixels > owner.reflection_pixels:
+			reflection_owner = id
+	return id == reflection_owner
+
+
+func _write_reflection(color_layer : RID, depth_layer : RID, msaa : bool, size : Vector2i, inv_projection : Projection) -> void:
+	if !reflection_shaders[0].is_valid():
+		var copy_shader := _load_shader(REFLECTION_SHADER_PATH, &"copy")
+		var msaa_shader := _load_shader(REFLECTION_SHADER_PATH, &"msaa")
+		if !copy_shader.is_valid() || !msaa_shader.is_valid():
+			for s : RID in [copy_shader, msaa_shader]:
+				if s.is_valid():
+					rd.free_rid(s)
+			return
+		reflection_shaders = [copy_shader, msaa_shader]
+		reflection_pipelines = [rd.compute_pipeline_create(copy_shader), rd.compute_pipeline_create(msaa_shader)]
+		reflection_push.resize(80)
+	if reflection_size != size || !rd.texture_is_valid(reflection_rd):
+		_create_reflection_image(size, true)
+	var version := int(msaa)
+	_encode_mat4(reflection_push, 0, inv_projection)
+	reflection_push.encode_u32(64, size.x)
+	reflection_push.encode_u32(68, size.y)
+	reflection_push.encode_float(72, max_distance * cloud_scale)
+	var uniform_set := UniformSetCacheRD.get_cache(reflection_shaders[version], 0, [
+		_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [nearest_sampler, color_layer]),
+		_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, [nearest_sampler, depth_layer]),
+		_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 2, [reflection_rd]),
+	])
+	var list := rd.compute_list_begin()
+	rd.compute_list_bind_compute_pipeline(list, reflection_pipelines[version])
+	rd.compute_list_bind_uniform_set(list, uniform_set, 0)
+	rd.compute_list_set_push_constant(list, reflection_push, reflection_push.size())
+	rd.compute_list_dispatch(list, ceili(size.x / 8.0), ceili(size.y / 8.0), 1)
+	rd.compute_list_end()
 
 
 func _init() -> void:
 	effect_callback_type = CompositorEffect.EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT
-	lights_bytes.resize(144 + MAX_OMNI_LIGHTS * 48) # Lights block head: 144 byte header + directional lights, then 48 bytes per omni light; effectors follow. Must match the Lights block layout in SunshineClouds3Raymarch.glsl.
+	lights_bytes.resize(144 + MAX_OMNI_LIGHTS * 48) # 144 byte header + directional lights, then 48 bytes per omni light (effectors follow). Must match the Lights block in SunshineClouds3Raymarch.glsl.
 	effector_bytes.resize(MAX_EFFECTORS * 48)
 	# Initial values don't go through the setters.
 	_sync_layers()
@@ -658,11 +975,19 @@ func _notification(what : int) -> void:
 		nearest_sampler, noise_sampler, lut_sampler, background_sampler,
 		params_buffer, layers_buffer, shadow_buffer, sky_buffer, atmosphere_buffer, point_sample_data_buffer, lights_buffer,
 		transmittance_texture, scattering_texture, irradiance_texture, shadow_texture, shadow_keys[0], shadow_keys[1],
-		skybox_texture, skybox_keys[0], skybox_keys[1], black_texture,
+		skybox_texture, skybox_keys[0], skybox_keys[1], black_texture, reflection_shaders[0], reflection_shaders[1], heightmap_buffer,
 		empty_space_buffer, empty_space_texture, empty_space_scratch[0], empty_space_scratch[1], noise_windows, coverage_windows]
+	rids.append_array(heightmap_shaders)
+	# Remove a global this effect added (inlined: its own functions can't be called here).
+	if reflection_global != &"" && reflection_global_added:
+		RenderingServer.global_shader_parameter_remove(reflection_global)
+	if rd.texture_is_valid(reflection_rd):
+		rids.append(reflection_rd)
 	rids.append_array(precompute_shaders)
 	rids.append_array(empty_space_shaders)
-	rids.append_array(retired_textures)
+	for texture in retired_textures:
+		if rd.texture_is_valid(texture):
+			rids.append(texture)
 	for rid in rids:
 		if rid.is_valid():
 			rd.free_rid(rid)
@@ -672,8 +997,8 @@ func _notification(what : int) -> void:
 			buffers.clear_context(BUFFERS_CONTEXT)
 
 
-## Reimports (in the editor) and recompiles the shaders, then swaps them in on the render thread.
-## If one doesn't compile, the clouds keep the shaders they had.
+## Reimports (in the editor) and recompiles the shaders on the render thread; if one fails, the old
+## ones are kept.
 func reload_shaders() -> void:
 	# EditorInterface only exists in editor builds; naming it directly fails to parse in exports.
 	if Engine.is_editor_hint() && Engine.has_singleton(&"EditorInterface"):
@@ -703,7 +1028,7 @@ func _reload_shaders() -> void:
 func _check_shader_sources() -> void:
 	if !auto_reload_shaders || Time.get_ticks_msec() < next_shader_check:
 		return
-	next_shader_check = Time.get_ticks_msec() + 1000 # Shader source poll interval (ms) for auto_reload_shaders. 500-2000: lower reacts faster to saves but hashes every shader file more often.
+	next_shader_check = Time.get_ticks_msec() + 1000 # Poll interval (ms). 500-2000: lower reacts faster but hashes every shader file more often.
 	if !Engine.has_singleton(&"EditorInterface") || Engine.get_singleton(&"EditorInterface").get_resource_filesystem().is_scanning():
 		return
 	var sources_hash := _shader_sources_hash()
@@ -714,15 +1039,14 @@ func _check_shader_sources() -> void:
 
 func _shader_sources_hash() -> String:
 	var hashes := PackedStringArray()
-	for directory : String in ["res://addons/SunshineClouds3/Compute/", "res://addons/SunshineClouds3/Compute/atmosphere/"]: # Folders whose .glsl and .glslinc files auto_reload_shaders watches; add any new shader folder here.
+	for directory : String in ["res://addons/SunshineClouds3/Compute/", "res://addons/SunshineClouds3/Compute/atmosphere/"]: # Watched shader folders; add new ones here.
 		for file in DirAccess.get_files_at(directory):
 			if file.get_extension() == "glsl" || file.get_extension() == "glslinc":
 				hashes.append(FileAccess.get_md5(directory + file))
 	return "".join(hashes)
 
 
-## Rebuilds active_layers from the enabled layers, and again whenever a layer changes (toggled or
-## its curves edited), rebaking the profiles.
+## Rebuilds active_layers from the enabled layers and rebakes the profiles; reruns whenever a layer changes.
 func _sync_layers() -> void:
 	var active : Array[CloudLayer] = []
 	var enabled_count := 0
@@ -822,7 +1146,7 @@ func build_curl_noise() -> void:
 	if local_rd == null:
 		push_error("SunshineClouds3: building curl noise needs a RenderingDevice (Forward+ or Mobile).")
 		return
-	var spirv := (load("res://addons/SunshineClouds3/Compute/SunshineClouds3CurlNoise.glsl") as RDShaderFile).get_spirv() # Curl noise bake compute shader, run once when the curl texture is (re)built.
+	var spirv := (load("res://addons/SunshineClouds3/Compute/SunshineClouds3CurlNoise.glsl") as RDShaderFile).get_spirv()
 	var curl_shader := local_rd.shader_create_from_spirv(spirv) if spirv.compile_error_compute.is_empty() else RID()
 	if !curl_shader.is_valid():
 		push_error("SunshineClouds3CurlNoise.glsl: %s" % spirv.compile_error_compute)
@@ -881,8 +1205,8 @@ func build_curl_noise() -> void:
 		curl_noise = curl
 
 
-## Saves images as an ImageTexture3D at path, rebuilding the loaded texture in place so everything
-## using it updates. Returns null if it couldn't be saved.
+## Saves images as an ImageTexture3D at path, rebuilding any loaded copy in place so users update.
+## Returns null on failure.
 func _save_texture_3d(path : String, format : Image.Format, size : Vector3i, images : Array[Image]) -> ImageTexture3D:
 	var texture : ImageTexture3D
 	if ResourceLoader.has_cached(path):
@@ -935,7 +1259,7 @@ func _initialize() -> void:
 	shadow_buffer = rd.uniform_buffer_create(SHADOW_BYTES)
 	sky_buffer = rd.uniform_buffer_create(SKY_BYTES)
 	point_sample_data_buffer = rd.storage_buffer_create(SAMPLE_BUFFER_BYTES)
-	lights_buffer = rd.uniform_buffer_create(144 + (MAX_OMNI_LIGHTS + MAX_EFFECTORS) * 48) # Full Lights block: 144 byte header + directional lights, then 48 bytes per point (omni lights then effectors). Must match the points array size in SunshineClouds3Raymarch.glsl.
+	lights_buffer = rd.uniform_buffer_create(144 + (MAX_OMNI_LIGHTS + MAX_EFFECTORS) * 48) # Lights block: 144 byte header + directional lights, then 48 bytes per point (omni lights, then effectors). Must match SunshineClouds3Raymarch.glsl.
 
 	empty_space_buffer = rd.uniform_buffer_create(EMPTY_SPACE_BYTES)
 	empty_space_texture = _create_empty_space_texture(EMPTY_LEVEL_SIZE * Vector3i(1, 1, EMPTY_LEVELS), RenderingDevice.DATA_FORMAT_R16_SFLOAT)
@@ -950,13 +1274,12 @@ func _initialize() -> void:
 	atmosphere_bytes.resize(ATMOSPHERE_BYTES)
 	sample_bytes.resize(SAMPLE_BUFFER_BYTES)
 	push_bytes.resize(16)
-	density_set_inputs.resize(7)
-	skybox_set_inputs.resize(7)
+	density_set_inputs.resize(8)
+	skybox_set_inputs.resize(8)
 
 
-## Compiles the shaders, freeing the ones they replace (their pipelines and uniform sets go with
-## them). Returns false, keeping the old shaders, if one that draws doesn't compile; without the
-## sample shader samples just stay queued.
+## Compiles the shaders, freeing those replaced (and with them their pipelines and uniform sets).
+## Returns false, keeping the old ones, if a draw shader fails; without the sample shader, samples stay queued.
 func _create_shaders() -> bool:
 	var new_shaders : Array[RID] = [_load_shader(SHADER_PATH, &"raymarch"), _load_shader(RESOLVE_SHADER_PATH, &"resolve"),
 		_load_shader(SHADER_PATH, &"shadow_map"), _load_shader(SHADER_PATH, &"shadow_blend"),
@@ -988,17 +1311,30 @@ func _create_shaders() -> bool:
 	resolve_msaa_shader = new_shaders[7]
 	msaa_composite_shader = new_shaders[8]
 	msaa_composite_pipelines.clear()
+	# The reflection shaders reload on next use.
+	for s : RID in reflection_shaders:
+		if s.is_valid():
+			rd.free_rid(s)
+	reflection_shaders = [RID(), RID()]
+	reflection_pipelines = [RID(), RID()]
+	# The heightmap shaders too.
+	for s : RID in heightmap_shaders:
+		if s.is_valid():
+			rd.free_rid(s)
+	heightmap_shaders = []
+	heightmap_failed = false
 	precompute_shaders = new_shaders.slice(9, 9 + PRECOMPUTE_VERSIONS.size())
 	empty_space_shaders = new_shaders.slice(9 + PRECOMPUTE_VERSIONS.size())
 	sample_shader = new_sample_shader
 
 	for pipelines : Array[RID] in [raymarch_pipelines, resolve_pipelines, shadow_pipelines, skybox_pipelines, sample_pipelines, precompute_pipelines, empty_space_pipelines]:
 		pipelines.clear()
-	raymarch_pipelines.resize((MAX_LAYERS + 1) * 3 * 2) # Per layer count and interlace pass, without and with MSAA.
-	resolve_pipelines.resize(4) # Atmosphere off/on, without and with MSAA.
-	shadow_pipelines.resize(MAX_LAYERS + 1)
-	skybox_pipelines.resize(MAX_LAYERS + 1)
-	sample_pipelines.resize(MAX_LAYERS + 1)
+	raymarch_pipelines.resize((MAX_LAYERS + 1) * 3 * 2 * 2) # Layer count x interlace pass x MSAA off/on x heightmap off/on.
+	resolve_pipelines.resize(8) # Atmosphere x MSAA x glow shadows, each off/on.
+	# Layer count x heightmap off/on.
+	shadow_pipelines.resize((MAX_LAYERS + 1) * 2)
+	skybox_pipelines.resize((MAX_LAYERS + 1) * 2)
+	sample_pipelines.resize((MAX_LAYERS + 1) * 2)
 	precompute_pipelines.resize(PRECOMPUTE_VERSIONS.size())
 	empty_space_pipelines.resize(EMPTY_SPACE_VERSIONS.size())
 	return true
@@ -1111,7 +1447,7 @@ func _on_noise_changed() -> void:
 # is off, rays use the next or step as without the map.
 func _update_empty_space(camera_position : Vector3, frame_layers : Array[CloudLayer], noise_rid : RID, coverage_rid : RID, profile_rid : RID) -> void:
 	var layer_count := frame_layers.size()
-	if !empty_space_skipping || spherical_planet || layer_count == 0:
+	if !empty_space_skipping || spherical_planet || _heightmap_on() || layer_count == 0:
 		if empty_space_bytes.decode_u32(EMPTY_LEVELS * 32) != 0:
 			empty_space_bytes.fill(0)
 			rd.buffer_update(empty_space_buffer, 0, EMPTY_SPACE_BYTES, empty_space_bytes)
@@ -1253,7 +1589,7 @@ func _noise_drift(from : PackedVector3Array, to : PackedVector3Array, tiles : Pa
 ## Frees a texture a few frames from now.
 func _retire(texture : RID) -> void:
 	retired_textures.append(texture)
-	retired_frames.append(Engine.get_frames_drawn() + 3) # Frames a replaced texture waits before it's freed: freeing mid frame breaks materials drawn later that frame. 2-4: needs to cover the frames in flight; higher only holds VRAM longer.
+	retired_frames.append(Engine.get_frames_drawn() + 3) # Freeing mid frame breaks materials drawn later that frame. 2-4: must cover frames in flight; higher only holds VRAM longer.
 
 
 func _precompute_dispatch(version : int, uniforms : Array[RDUniform], size : Vector3i, scattering_order : int = 0) -> void:
@@ -1286,16 +1622,32 @@ func _uniform(type : RenderingDevice.UniformType, binding : int, ids : Array[RID
 	return uniform
 
 
-## Called by SunshineClouds3Driver on the render thread: the light projector (a DrawableTexture2D
-## of target_size) the shadow map is blitted into each frame through blit_material, and the
-## transform and instance id of the light it's on (shadow_caster_id). An invalid target means none:
-## the shadows fall back to screen space.
+## Called by SunshineClouds3Driver (render thread): the projector (a DrawableTexture2D of target_size)
+## the shadow map is blitted into each frame via blit_material, and its light's transform and instance
+## id. An invalid target falls back to screen-space shadows.
 func set_shadow_projector(target : RID, target_size : Vector2i, blit_material : RID, light_transform : Transform3D, light_id : int) -> void:
 	shadow_projector = target
 	shadow_projector_size = target_size
 	shadow_blit_material = blit_material
 	shadow_light_transform = light_transform
 	shadow_projector_light_id = light_id
+
+
+## Called by SunshineClouds3Driver (render thread): the light-space point (light local XY) the projector
+## window is centred on from the next blit (its offset is minus it), and whether the light has repeat
+## off (windowed); otherwise the map is blitted as is.
+func set_shadow_projector_center(center : Vector2, windowed : bool) -> void:
+	shadow_projector_center = center
+	shadow_projector_windowed = windowed
+
+
+## Called by SunshineClouds3Driver (main thread): where the projector window should move, i.e. the
+## first viewport's camera in light space snapped to map texels.
+func get_shadow_projector_center_request() -> Vector2:
+	_shadow_projector_center_mutex.lock()
+	var center := _shadow_projector_center_request
+	_shadow_projector_center_mutex.unlock()
+	return center
 
 
 ## Called by SunshineClouds3Driver every frame (main thread), with set_effectors(): the lights on the
@@ -1315,7 +1667,7 @@ func set_lights(directional_lights : Array[DirectionalLight3D], directional_sett
 	var key := [radiance_scale, directional_energy_multiplier, omni_energy_multiplier, cloud_shadow_horizon_fade, light_step_growth,
 		light_march_distance, layers_span, cloud_scale, spherical_planet, planet_center, planet_radius]
 	if omni_lights.size() > MAX_OMNI_LIGHTS:
-		# Which are the nearest moves with the camera.
+		# The nearest set changes as the camera moves.
 		key.append(camera_position)
 	for i in directional_lights.size():
 		if !is_instance_valid(directional_lights[i]):
@@ -1323,7 +1675,7 @@ func set_lights(directional_lights : Array[DirectionalLight3D], directional_sett
 			continue
 		var light : DirectionalLight3D = directional_lights[i]
 		var settings := directional_settings[i] if i < directional_settings.size() && directional_settings[i] else default_directional_settings
-		key.append_array([light, light.global_transform.basis, light.light_energy, light.light_volumetric_fog_energy, light.is_visible_in_tree(),
+		key.append_array([light, light.global_transform.basis, light.light_energy, light.light_volumetric_fog_energy, light_shown(light),
 			settings.color, settings.energy_multiplier, settings.cast_cloud_shadows, settings.shadow_samples])
 	for i in omni_lights.size():
 		if !is_instance_valid(omni_lights[i]):
@@ -1376,12 +1728,16 @@ func release_lights() -> void:
 	lights_mutex.unlock()
 
 
-# The lowest floor and highest ceiling of the layers, times cloud_scale.
+# Lowest floor and highest ceiling of the layers, times cloud_scale (ceilings at max heightmap lift while on).
 func _layers_span() -> Vector2:
 	var span := Vector2(INF, -INF)
+	var lifted := _heightmap_on()
 	for layer in active_layers:
-		span = Vector2(minf(span.x, layer.cloud_floor), maxf(span.y, layer.cloud_ceiling))
-	return span * cloud_scale
+		var ceiling := layer.cloud_ceiling * cloud_scale
+		if lifted:
+			ceiling = _lifted_ceiling(layer.cloud_floor * cloud_scale, ceiling)
+		span = Vector2(minf(span.x, layer.cloud_floor * cloud_scale), maxf(span.y, ceiling))
+	return span
 
 
 func _reaches_layers(position : Vector3, radius : float, layers_span : Vector2) -> bool:
@@ -1389,15 +1745,14 @@ func _reaches_layers(position : Vector3, radius : float, layers_span : Vector2) 
 	return radius > 0.0 && height - radius <= layers_span.y && height + radius >= layers_span.x
 
 
-## The planet's centre: planet_center with spherical_planet, else (0, -planet_radius, 0). Its radius
-## is scaled by cloud_scale with the top of the planet staying put.
+## planet_center with spherical_planet, else (0, -planet_radius, 0); shifted so the planet's top
+## stays put as cloud_scale scales its radius.
 func get_planet_center() -> Vector3:
 	var center := planet_center if spherical_planet else Vector3(0.0, -planet_radius * 1000.0, 0.0)
 	return center + Vector3.UP * planet_radius * 1000.0 * (1.0 - cloud_scale)
 
 
-## The height the cloud layers are placed by at position: world Y, or with spherical_planet the
-## altitude above the planet's surface.
+## Height the cloud layers are placed by: world Y, or with spherical_planet the altitude above the surface.
 func get_cloud_height(position : Vector3) -> float:
 	return position.distance_to(get_planet_center()) - planet_radius * 1000.0 * cloud_scale if spherical_planet else position.y
 
@@ -1407,16 +1762,13 @@ func get_planet_up(position : Vector3) -> Vector3:
 	return (position - get_planet_center()).normalized() if spherical_planet else Vector3.UP
 
 
-# Encodes the directional lights (at most MAX_DIRECTIONAL_LIGHTS) and picks the shadow caster, and
-# keeps them for the fallback. With none of them existing, the fallback lights instead.
+
 func _encode_directional_lights(lights : Array[DirectionalLight3D], settings : Array[CloudDirectionalLightSettings]) -> void:
 	var directional_radiance := _solar_irradiance() * radiance_scale * directional_energy_multiplier
 	var horizon := sin(deg_to_rad(cloud_shadow_horizon_fade))
 	light_id_count = 0
 	wanted_caster_id = 0
 	wanted_caster_direction = Vector3.ZERO
-	if !lights.is_empty() && is_instance_valid(lights[0]):
-		atmosphere_sun_direction = lights[0].global_transform.basis.z.normalized()
 	var any_exist := false
 	var directions := PackedVector3Array()
 	var radiances := PackedVector3Array()
@@ -1425,13 +1777,13 @@ func _encode_directional_lights(lights : Array[DirectionalLight3D], settings : A
 	for i in lights.size():
 		if !is_instance_valid(lights[i]):
 			continue
-		# Hidden or unlit ones count: they're the lights given, just dark.
+		# Hidden or unlit lights still count as given, just dark.
 		any_exist = true
 		if light_id_count == MAX_DIRECTIONAL_LIGHTS:
 			continue
 		var light := lights[i]
 		var energy := light.light_energy * light.light_volumetric_fog_energy
-		if !light.is_visible_in_tree() || energy <= 0.0:
+		if !light_shown(light) || energy <= 0.0:
 			continue
 		var light_settings := settings[i] if i < settings.size() && settings[i] else default_directional_settings
 		var direction := light.global_transform.basis.z.normalized()
@@ -1458,12 +1810,22 @@ func _encode_directional_lights(lights : Array[DirectionalLight3D], settings : A
 	last_directional_directions = directions
 	last_directional_radiance = radiances
 	last_directional_samples = samples
-	last_sun_direction = atmosphere_sun_direction
+	atmosphere_light_directions = directions
+	atmosphere_light_weights = radiances
 	lights_bytes.encode_s32(0, light_id_count)
 
 
-# Encodes the directional lights without a driver's: the last ones a driver gave, else the fallback
-# light. Neither casts the shadow map (there's no light to project it from).
+## is_visible_in_tree(), or would be but for a driver hiding it below the horizon (BELOW_HORIZON_META);
+## such a light still lights the clouds and atmosphere (twilight).
+static func light_shown(light : DirectionalLight3D) -> bool:
+	if light.is_visible_in_tree():
+		return true
+	if !light.has_meta(BELOW_HORIZON_META):
+		return false
+	var parent := light.get_parent() as Node3D
+	return parent == null || parent.is_visible_in_tree()
+
+
 func _encode_fallback_lights() -> void:
 	using_fallback = true
 	fallback_key = _fallback_key()
@@ -1472,12 +1834,15 @@ func _encode_fallback_lights() -> void:
 	wanted_caster_direction = Vector3.ZERO
 	var directional_radiance := _solar_irradiance() * radiance_scale * directional_energy_multiplier
 	var count := 0
+	atmosphere_light_directions = PackedVector3Array()
+	atmosphere_light_weights = PackedVector3Array()
 	if has_last_directional:
 		count = mini(mini(last_directional_directions.size(), last_directional_radiance.size()), mini(last_directional_samples.size(), MAX_DIRECTIONAL_LIGHTS))
 		for n in count:
 			_encode_vec4(lights_bytes, 16 + n * 32, last_directional_directions[n], _first_light_step(last_directional_samples[n]))
 			_encode_vec4(lights_bytes, 32 + n * 32, directional_radiance * last_directional_radiance[n], last_directional_samples[n])
-		atmosphere_sun_direction = last_sun_direction
+			atmosphere_light_directions.append(last_directional_directions[n])
+			atmosphere_light_weights.append(last_directional_radiance[n])
 	else:
 		var elevation := deg_to_rad(fallback_light_elevation)
 		var azimuth := deg_to_rad(fallback_light_azimuth)
@@ -1485,32 +1850,48 @@ func _encode_fallback_lights() -> void:
 		var color := fallback_light_color
 		var shadow_samples := default_directional_settings.shadow_samples
 		_encode_vec4(lights_bytes, 16, direction, _first_light_step(shadow_samples))
-		_encode_vec4(lights_bytes, 32, directional_radiance * Vector3(color.r, color.g, color.b) * fallback_light_energy, shadow_samples)
+		var weight := Vector3(color.r, color.g, color.b) * fallback_light_energy
+		_encode_vec4(lights_bytes, 32, directional_radiance * weight, shadow_samples)
 		count = 1
-		atmosphere_sun_direction = direction
+		atmosphere_light_directions.append(direction)
+		atmosphere_light_weights.append(weight)
 	lights_bytes.encode_s32(0, count)
 
 
 # What the fallback lights are encoded from (checked on the render thread while they're in use).
 func _fallback_key() -> Array:
 	return [radiance_scale, directional_energy_multiplier, light_step_growth, light_march_distance, cloud_scale, has_last_directional,
-		last_directional_directions, last_directional_radiance, last_directional_samples, last_sun_direction,
+		last_directional_directions, last_directional_radiance, last_directional_samples,
 		fallback_light_elevation, fallback_light_azimuth, fallback_light_color, fallback_light_energy]
 
 
-## Forgets the last directional lights a driver gave, so the fallback light lights the clouds until
-## one gives some again.
+func _encode_atmosphere_lights(directions : PackedVector3Array, weights : PackedVector3Array, up : Vector3) -> Vector3:
+	var count := 0
+	var first := up
+	for i in mini(mini(directions.size(), weights.size()), MAX_DIRECTIONAL_LIGHTS):
+		var weight := weights[i]
+		if maxf(weight.x, maxf(weight.y, weight.z)) <= 0.0 || directions[i].dot(up) < ATMOSPHERE_LIGHT_MIN_MU:
+			continue
+		if count == 0:
+			first = directions[i]
+		var cover := clampf(Color(weight.x, weight.y, weight.z).get_luminance(), 0.0, 1.0)
+		_encode_vec4(params_bytes, 384 + count * 32, directions[i], cover)
+		_encode_vec4(params_bytes, 400 + count * 32, weight, 0.0)
+		count += 1
+	params_bytes.encode_s32(380, count)
+	return first
+
+
+## Forgets the last directional lights a driver gave; the fallback light is used until a driver gives more.
 func forget_last_lights() -> void:
 	lights_mutex.lock()
 	has_last_directional = false
 	last_directional_directions = PackedVector3Array()
 	last_directional_radiance = PackedVector3Array()
 	last_directional_samples = PackedInt32Array()
-	last_sun_direction = Vector3.UP
 	lights_mutex.unlock()
 
 
-# Encodes the omni lights reaching the layers as the first points. Returns how many.
 func _encode_omni_lights(lights : Array[OmniLight3D], settings : Array[CloudOmniLightSettings], camera_position : Vector3, layers_span : Vector2) -> int:
 	var reaching := 0
 	_size_point_scores(lights.size())
@@ -1540,8 +1921,6 @@ func _encode_omni_lights(lights : Array[OmniLight3D], settings : Array[CloudOmni
 	return count
 
 
-# An omni light's range on the clouds, energy multiplier and shadow samples: a SunshineOmniLight's
-# own (its cloud_radius), else its settings' with its omni_range.
 func _omni_shape(light : OmniLight3D, settings : Array[CloudOmniLightSettings], index : int) -> Vector3:
 	var sunshine_light := light as SunshineOmniLight
 	if sunshine_light != null:
@@ -1550,7 +1929,6 @@ func _omni_shape(light : OmniLight3D, settings : Array[CloudOmniLightSettings], 
 	return Vector3(light.omni_range, light_settings.energy_multiplier, light_settings.shadow_samples)
 
 
-# Encodes the effectors reaching the layers into effector_bytes. Returns how many.
 func _encode_effectors(effectors : Array[Node3D], settings : Array[CloudEffectorSettings], camera_position : Vector3, layers_span : Vector2) -> int:
 	var reaching := 0
 	_size_point_scores(effectors.size())
@@ -1612,15 +1990,14 @@ func _effector_shape(effector : Node3D, settings : Array[CloudEffectorSettings],
 	return [radius, strength, falloff, radius, Vector3.ZERO]
 
 
-# point_scores for size nodes, all left out (INF) until scored: distance to the camera less radius.
+# Resets point_scores for size nodes to INF (unscored); a score is distance to the camera less radius.
 func _size_point_scores(size : int) -> void:
 	if point_scores.size() < size:
 		point_scores.resize(size)
 	point_scores.fill(INF)
 
 
-# The next of size scored nodes to encode, taken out of point_scores: the first in list order when
-# they all fit, otherwise the nearest.
+# Takes the next scored node out of point_scores: the first in list order when all fit, else the nearest.
 func _next_point(size : int, nearest : bool) -> int:
 	var next := -1
 	for i in size:
@@ -1632,8 +2009,8 @@ func _next_point(size : int, nearest : bool) -> int:
 	return next
 
 
-## The first of steps light march steps, growing by light_step_growth to span light_march_distance
-## (times cloud_scale): first * (growth^n - 1) / (growth - 1) = that distance.
+## First of steps light march steps growing by light_step_growth to span light_march_distance (times
+## cloud_scale): first * (growth^n - 1) / (growth - 1) = distance.
 func _first_light_step(steps : int) -> float:
 	if steps <= 0:
 		return 0.0
@@ -1651,13 +2028,12 @@ func _solar_irradiance() -> Vector3:
 			1.91198, 2.03474, 2.02042, 2.02212, 1.93377, 1.95809, 1.91686, 1.8298, 1.8685, 1.8931, 1.85149,
 			1.8504, 1.8341, 1.8345, 1.8147, 1.78158, 1.7533, 1.6965, 1.68194, 1.64654, 1.6048, 1.52143,
 			1.55622, 1.5113, 1.474, 1.4482, 1.41018, 1.36775, 1.34188, 1.31429, 1.28303, 1.26758, 1.2367,
-			1.2082, 1.18737, 1.14683, 1.12362, 1.1058, 1.07124, 1.04992][int(ATMOSPHERE_LAMBDAS[i] - 360.0) / 10] # Solar irradiance (W.m^-2.nm^-1) from Bruneton's demo.cc, 10 nm bins from 360 to 830 nm. Measured data, don't tune: values sit around 1.0-2.0.
+			1.2082, 1.18737, 1.14683, 1.12362, 1.1058, 1.07124, 1.04992][int(ATMOSPHERE_LAMBDAS[i] - 360.0) / 10] # W.m^-2.nm^-1 from Bruneton's demo.cc, 10 nm bins from 360 to 830 nm. Measured data, don't tune.
 	return solar
 
 
-## Colour of a light towards direction at position after the atmosphere (as
-## GetTransmittanceToSun at ATMOSPHERE_LAMBDAS for r, g, b, integrated on the CPU), white balanced
-## against it straight overhead; 0 once its disc has set.
+## Colour of a light towards direction at position after the atmosphere (GetTransmittanceToSun at
+## ATMOSPHERE_LAMBDAS, on the CPU), white balanced against overhead; 0 once its disc has set.
 func get_light_color(direction : Vector3, position : Vector3) -> Color:
 	var bottom := planet_radius * 1000.0
 	# Unscaled, as the atmosphere is the same one scaled by cloud_scale.
@@ -1713,8 +2089,13 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		background_rid = black_texture
 	if !noise_rid.is_valid() || !profile_rid.is_valid() || !coverage_rid.is_valid() || !curl_rid.is_valid():
 		return
-	# Changes to layers that skipped its setter (e.g. layers.append()) are picked up on the main
-	# thread, which owns the profile texture.
+	# Heightmap: while on, every cloud-sampling pass runs its _heightmap version with the texture and
+	# Heightmap buffer bound. Off, none of it is touched.
+	var heightmap_rid := RID()
+	if _heightmap_on() && _ensure_heightmap_resources():
+		heightmap_rid = RenderingServer.texture_get_rd_texture(heightmap.get_rid())
+	var lifted := heightmap_rid.is_valid()
+	# Layer changes that skipped the setter (e.g. layers.append()) sync on the main thread (owns the profile).
 	if layers != synced_layers:
 		_sync_layers.call_deferred()
 	var frame_layers := active_layers
@@ -1734,7 +2115,9 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 	if first_viewport:
 		for i in range(retired_textures.size() - 1, -1, -1):
 			if engine_frame >= retired_frames[i]:
-				rd.free_rid(retired_textures[i])
+				# A reflection image may have gone with its Texture2DRD's RenderingServer texture.
+				if rd.texture_is_valid(retired_textures[i]):
+					rd.free_rid(retired_textures[i])
 				retired_textures.remove_at(i)
 				retired_frames.remove_at(i)
 		# Forget viewports that are gone (their buffers freed our textures with them).
@@ -1748,14 +2131,14 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		state = ViewportState.new()
 		viewport_states[buffers.get_instance_id()] = state
 	state.frame += 1
+	# Whether this viewport writes the reflection image (its first view's) this frame.
+	var reflect := reflections_enabled && reflection_texture != null && _is_reflection_owner(buffers, state, size, engine_frame)
 	var view_count := buffers.get_view_count()
 	var raymarch_size := Vector2i(ceili(float(size.x) / raymarch_resolution), ceili(float(size.y) / raymarch_resolution))
-	# With 3D MSAA the scene is in multisampled textures until the end of the transparent pass, when
-	# Godot resolves the colour over anything written to the resolved one before (and its depth
-	# resolve averages the samples). The raymarch and resolve then run their msaa versions, which
-	# read the multisampled depth, and the resolve leaves its changes to the colour per surface
-	# (msaa_near, msaa_far) for SunshineClouds3MsaaComposite.glsl to blend into the multisampled
-	# colour a sample at a time.
+	# With 3D MSAA the scene stays multisampled until the end of the transparent pass, when Godot resolves
+	# the colour over anything written to the resolved texture (and averages depth). So the raymarch and
+	# resolve run msaa versions reading multisampled depth, and the resolve stores its colour changes per
+	# surface (msaa_near, msaa_far) for SunshineClouds3MsaaComposite.glsl to blend in per sample.
 	var msaa := buffers.get_msaa_3d() != RenderingServer.VIEWPORT_MSAA_DISABLED
 	if buffers.has_texture(BUFFERS_CONTEXT, &"raymarch") && buffers.get_texture_slice_size(BUFFERS_CONTEXT, &"raymarch", 0) != raymarch_size:
 		buffers.clear_context(BUFFERS_CONTEXT)
@@ -1773,15 +2156,13 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 					RenderingDevice.TEXTURE_SAMPLES_1, size, view_count, 1, true, false)
 		state.prev_view_projections.clear()
 
-	# Visual profiler: ">" opens a folder and "<" closes it; each timestamp is an entry lasting
-	# until the next one.
+	# Visual profiler: ">" opens a folder, "<" closes it; each timestamp lasts until the next.
 	rd.capture_timestamp(">Sunshine Clouds")
 	if atmosphere_changed:
 		atmosphere_changed = false
 		atmosphere_precompute_pending = true
-		# Bruneton's AtmosphereParameters for ATMOSPHERE_LAMBDAS, in kilometres, as model.cc builds
-		# them from demo.cc's spectra (the lambdas fall on the 10 nm bins). Lengths are times
-		# cloud_scale and extinctions over it, so the scaled atmosphere looks the same.
+		# Bruneton's AtmosphereParameters for ATMOSPHERE_LAMBDAS in km, as model.cc builds them from
+		# demo.cc's spectra. Lengths are times cloud_scale and extinctions over it, so scaling looks the same.
 		var solar := _solar_irradiance()
 		var rayleigh := Vector3.ZERO
 		var absorption := Vector3.ZERO
@@ -1871,9 +2252,8 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		_retire(delta_mie)
 		_retire(delta_scattering_density)
 
-	# The layers once a frame: their wind delta is since the last frame. Their sizes are times
-	# cloud_scale and their extinction over it; the noise offsets are world positions already (the
-	# driver scales the wind).
+	# Layers, once a frame (wind delta is since the last frame). Sizes are times cloud_scale and extinction
+	# over it; noise offsets are already world positions (the driver scales the wind).
 	if first_viewport:
 		for i in layer_count:
 			var layer := frame_layers[i]
@@ -1900,6 +2280,13 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 			layers_bytes.encode_float(offset + 104, 1.0 if invert_clouds else 0.0)
 		if layer_count > 0:
 			rd.buffer_update(layers_buffer, 0, layer_count * LAYER_BYTES, layers_bytes)
+		if lifted:
+			var bytes := PackedByteArray()
+			bytes.resize(HEIGHTMAP_BYTES)
+			_encode_heightmap(bytes)
+			if bytes != heightmap_bytes:
+				heightmap_bytes = bytes
+				rd.buffer_update(heightmap_buffer, 0, HEIGHTMAP_BYTES, heightmap_bytes)
 		var background_basis := Basis.from_euler(background_rotation * (PI / 180.0)).inverse()
 		var sky_key_now := [has_background, background_color, background_energy, background_fade_brightness, background_basis,
 			background_skybox_energy, skybox_ground_color, background_rid, radiance_scale, ground_height, skybox_energy, skybox_cloud_dimming, coverage,
@@ -1941,8 +2328,7 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		var mean := total / maxi(count, 1)
 		noise_stats = Vector2(mean, sqrt(maxf(total_squared / maxi(count, 1) - mean * mean, 1e-6))) if count > 0 else Vector2(0.5, 0.25)
 
-	# A tiny shadow map while shadows are off, which the resolve still binds; keys only while it's
-	# not rendered every frame.
+	# A tiny shadow map while shadows are off (the resolve still binds it); keys only if not rendered every frame.
 	var shadow_resolution := cloud_shadow_resolution if cloud_shadows else 4
 	var use_keys := cloud_shadows && cloud_shadow_update_interval > 1
 	if shadow_resolution != shadow_texture_resolution || use_keys != shadow_keys[0].is_valid():
@@ -1967,7 +2353,6 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 	# The lights, and the caster the shadows should move to.
 	var wanted_id := shadow_caster_id
 	var wanted_direction := shadow_caster_direction
-	var sun_direction := atmosphere_sun_direction
 	if first_viewport:
 		lights_mutex.lock()
 		if lights_driven && lights_released:
@@ -1984,7 +2369,8 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		elif using_fallback && _fallback_key() != fallback_key:
 			_encode_fallback_lights()
 			lights_dirty = true
-		sun_direction = atmosphere_sun_direction
+		frame_light_directions = atmosphere_light_directions
+		frame_light_weights = atmosphere_light_weights
 		if lights_dirty || atmosphere_enabled != uploaded_atmosphere_enabled:
 			lights_dirty = false
 			lights_version += 1
@@ -2013,6 +2399,8 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		state.resolve_sets.resize(view_count * 2)
 	var parity := state.frame % 2
 	var ambient_tint := atmosphere_tint.srgb_to_linear()
+	# The same for every view: they share the camera's position.
+	var sun_direction := _encode_atmosphere_lights(frame_light_directions, frame_light_weights, get_planet_up(cam_transform.origin))
 	for view in view_count:
 		var projection := scene_data.get_view_projection(view)
 		var view_projection := projection * world_to_camera
@@ -2021,7 +2409,6 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		_encode_mat4(params_bytes, 0, projection.inverse())
 		_encode_mat4(params_bytes, 64, Projection(cam_transform))
 		_encode_mat4(params_bytes, 128, state.prev_view_projections[view] if history_valid else view_projection)
-		_encode_vec4(params_bytes, 192, sun_direction, 0.0)
 		params_bytes.encode_u32(204, state.frame & 0x7FFFFFFF)
 		_encode_vec4(params_bytes, 208, cam_transform.origin - get_planet_center(), 1.0 if spherical_planet else 0.0)
 		params_bytes.encode_u32(224, size.x)
@@ -2055,10 +2442,13 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		params_bytes.encode_float(356, ambient_occlusion)
 		params_bytes.encode_float(360, ambient_ground_strength)
 		params_bytes.encode_float(364, ambient_extinction_scale)
-		_encode_vec4(params_bytes, 368, Vector3(ground_color.r, ground_color.g, ground_color.b), 0.0)
+		# Three floats: 380 is atmosphere_light_count (_encode_atmosphere_lights()).
+		params_bytes.encode_float(368, ground_color.r)
+		params_bytes.encode_float(372, ground_color.g)
+		params_bytes.encode_float(376, ground_color.b)
 		# cam_transform is between the eyes in stereo; projection has the eye's offset in it.
-		_encode_vec4(params_bytes, 384, scene_data.get_view_eye_offset(view) if view_count > 1 else Vector3.ZERO, 0.0)
-		_encode_vec4(params_bytes, 400, Vector3(ambient_tint.r, ambient_tint.g, ambient_tint.b), 0.0)
+		_encode_vec4(params_bytes, 512, scene_data.get_view_eye_offset(view) if view_count > 1 else Vector3.ZERO, 0.0)
+		_encode_vec4(params_bytes, 528, Vector3(ambient_tint.r, ambient_tint.g, ambient_tint.b), 0.0)
 		rd.buffer_update(params_buffer, 0, PARAMS_BYTES, params_bytes)
 
 		var color_layer := buffers.get_color_layer(view, msaa)
@@ -2067,10 +2457,9 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		var msaa_far := buffers.get_texture_slice(BUFFERS_CONTEXT, &"msaa_far", view, 0, 1, 1) if msaa else RID()
 		if view == 0 && first_viewport:
 			_update_empty_space(cam_transform.origin, frame_layers, noise_rid, coverage_rid, profile_rid)
-		if view == 0: #TODO: Add timing offsets to make this only render every other frame or every 3rd etc, for performance modulation.
-			# The shadow map passes and point samples bind the same textures; their sets are rebuilt
-			# together. None reads the depth, so binding 1 gets a texture of ours instead of a
-			# viewport's. Bindings a shader doesn't declare are ignored.
+		if view == 0: #TODO: Add timing offsets to render this only every Nth frame, for performance.
+			# The shadow map passes and point samples bind the same textures, so their sets are rebuilt together.
+			# None reads depth, so binding 1 gets one of our textures; undeclared bindings are ignored.
 			var density_inputs_changed := _set_input(density_set_inputs, 0, noise_rid)
 			density_inputs_changed = _set_input(density_set_inputs, 1, profile_rid) || density_inputs_changed
 			density_inputs_changed = _set_input(density_set_inputs, 2, coverage_rid) || density_inputs_changed
@@ -2078,9 +2467,12 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 			density_inputs_changed = _set_input(density_set_inputs, 4, shadow_texture) || density_inputs_changed
 			density_inputs_changed = _set_input(density_set_inputs, 5, shadow_keys[0]) || density_inputs_changed
 			density_inputs_changed = _set_input(density_set_inputs, 6, shadow_keys[1]) || density_inputs_changed
+			density_inputs_changed = _set_input(density_set_inputs, 7, heightmap_rid) || density_inputs_changed
+			var density_shader := heightmap_shaders[2] if lifted else shadow_shader
+			var points_shader := heightmap_shaders[4] if lifted else sample_shader
 			if density_inputs_changed || !rd.uniform_set_is_valid(shadow_sets[0]) \
 					|| (shadow_keys[0].is_valid() && !rd.uniform_set_is_valid(shadow_blend_set)) \
-					|| (sample_shader.is_valid() && !rd.uniform_set_is_valid(sample_set)):
+					|| (points_shader.is_valid() && !rd.uniform_set_is_valid(sample_set)):
 				var density_uniforms : Array[RDUniform] = [
 					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, [nearest_sampler, transmittance_texture]),
 					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [noise_sampler, noise_rid]),
@@ -2092,9 +2484,11 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 					_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 19, [shadow_buffer]),
 					_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 26, [lights_buffer]),
 				]
+				if lifted:
+					density_uniforms.append_array(_heightmap_uniforms(heightmap_rid))
 				for i in 3:
 					var target := shadow_texture if i == 0 else shadow_keys[i - 1]
-					shadow_sets[i] = UniformSetCacheRD.get_cache(shadow_shader, 0, density_uniforms + [
+					shadow_sets[i] = UniformSetCacheRD.get_cache(density_shader, 0, density_uniforms + [
 						_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 21, [target]),
 					]) if target.is_valid() else RID()
 				if shadow_keys[0].is_valid():
@@ -2103,14 +2497,13 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 						_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 24, [shadow_keys[0]]),
 						_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 25, [shadow_keys[1]]),
 					])
-				if sample_shader.is_valid():
-					sample_set = UniformSetCacheRD.get_cache(sample_shader, 0, density_uniforms + [
+				if points_shader.is_valid():
+					sample_set = UniformSetCacheRD.get_cache(points_shader, 0, density_uniforms + [
 						_uniform(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 22, [point_sample_data_buffer]),
 					])
 
-			# The shadow map, and the Shadow buffer the resolve's screen space shadows read: once a
-			# frame, and again, straight into shadow_texture, for a viewport whose camera is away
-			# from the one it's centred on.
+			# The shadow map and Shadow buffer (read by screen-space shadows): once a frame, and again straight
+			# into shadow_texture for a viewport whose camera is far from the map's centre.
 			var shadow_extent := maxf(cloud_shadow_extent * cloud_scale, 1.0)
 			var far_camera := !first_viewport && cam_transform.origin.distance_to(shadow_camera) > shadow_extent * 0.01
 			if first_viewport || far_camera:
@@ -2118,9 +2511,8 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 				var keyed := shadow_keys[0].is_valid() && !far_camera
 				if keyed:
 					shadow_age += 1
-				# A new caster: with keys, the current one's shadows first fade out to a lit key over
-				# the interval and the next one's then fade in from it (two maps in different light
-				# spaces can't be blended); without, it switches at once.
+				# New caster: with keys, the current shadows fade out to a lit key over the interval, then the
+				# new ones fade in (maps in different light spaces can't blend); without keys, switch at once.
 				if far_camera || wanted_id == shadow_caster_id:
 					shadow_fading = false
 				elif keyed && shadow_keys_ready > 0 && !shadow_fading:
@@ -2137,8 +2529,7 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 					shadow_key_sun = shadow_caster_direction
 					shadow_age = cloud_shadow_update_interval
 
-				# The projector has to be on the caster: the driver moves it a frame after a switch,
-				# and until then nothing is drawn.
+				# The projector must be on the caster; the driver moves it a frame after a switch.
 				var projector_mode := cloud_shadow_mode == SHADOW_MODE_PROJECTOR && shadow_projector.is_valid() && shadow_blit_material.is_valid()
 				var projector := projector_mode && shadow_projector_light_id == shadow_caster_id
 				if !projector_mode || projector:
@@ -2147,17 +2538,23 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 						light_to_world = Transform3D(Basis.looking_at(-shadow_caster_direction,
 							Vector3.FORWARD if absf(shadow_caster_direction.y) > 0.99 else Vector3.UP), Vector3.ZERO)
 					var world_to_light := light_to_world.affine_inverse()
+					if projector && first_viewport && shadow_projector_size.x > 0:
+						# Next window centre: camera in light space, snapped to whole texels (no swimming).
+						var texel := shadow_extent / shadow_projector_size.x
+						var camera_light := world_to_light * cam_transform.origin
+						_shadow_projector_center_mutex.lock()
+						_shadow_projector_center_request = (Vector2(camera_light.x, camera_light.y) / texel).round() * texel
+						_shadow_projector_center_mutex.unlock()
 					var to_sun := light_to_world.basis.z.normalized()
 					var sun_height := to_sun.dot(get_planet_up(cam_transform.origin))
-					# The horizon fade scales the strength. Faded out, screen space skips the map; the
-					# projector still gets it (all lit), so the light doesn't keep the last shadows.
+					# The horizon fade scales strength. Faded out, screen space skips the map; the projector
+					# still gets it (all lit) so the light doesn't keep stale shadows.
 					var fade := 1.0 if sun_height > 0.0 else 0.0
 					if cloud_shadow_horizon_fade > 0.0:
 						fade = smoothstep(0.0, sin(deg_to_rad(cloud_shadow_horizon_fade)), sun_height)
 					var shadows_active := cloud_shadows && layer_count > 0 && shadow_caster_direction != Vector3.ZERO && (fade > 0.0 || projector)
 
-					# With keys, the map is rendered every interval frames into them in turn, and again
-					# right away after the camera or sun jumps (the keys would show the wrong place).
+					# With keys, render into them in turn every interval frames, and at once after a camera or sun jump.
 					var render := shadows_active
 					if keyed:
 						var reset := shadow_keys_ready == 0 \
@@ -2178,7 +2575,10 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 						var march_ceiling := -INF
 						for layer in frame_layers:
 							march_floor = minf(march_floor, layer.cloud_floor * cloud_scale)
-							march_ceiling = maxf(march_ceiling, layer.cloud_ceiling * cloud_scale)
+							if lifted:
+								march_ceiling = maxf(march_ceiling, _lifted_ceiling(layer.cloud_floor * cloud_scale, layer.cloud_ceiling * cloud_scale))
+							else:
+								march_ceiling = maxf(march_ceiling, layer.cloud_ceiling * cloud_scale)
 						var thickness := maxf(march_ceiling - march_floor, 1.0) if shadows_active else 1.0
 						var extent := shadow_extent
 						_encode_mat4(shadow_bytes, 0, Projection(light_to_world))
@@ -2190,21 +2590,20 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 						_encode_vec4(shadow_bytes, 144, world_to_light * cam_transform.origin, 0.0)
 						shadow_bytes.encode_s32(156, cloud_shadow_steps)
 						shadow_bytes.encode_float(160, march_floor if shadows_active else 0.0)
-						shadow_bytes.encode_float(164, minf(thickness / sun_height, thickness * 8.0) if shadows_active && sun_height > 0.001 else 0.0) # Max shadow march length as a multiple of layer thickness: with a low sun the march would otherwise run for hundreds of km. 4-16: lower is cheaper but clips long low-sun shadows.
+						shadow_bytes.encode_float(164, minf(thickness / sun_height, thickness * 8.0) if shadows_active && sun_height > 0.001 else 0.0) # Caps the march at 8x layer thickness: a low sun would otherwise march hundreds of km. 4-16: lower is cheaper but clips low-sun shadows.
 						shadow_bytes.encode_s32(168, 1 if shadows_active && !projector else 0)
 						shadow_bytes.encode_float(172, screen_space_shadow_strength)
-						shadow_bytes.encode_float(176, screen_space_shadow_fade * extent * 0.5)
+						shadow_bytes.encode_float(176, cloud_shadow_edge_fade * extent * 0.5)
 						rd.buffer_update(shadow_buffer, 0, SHADOW_BYTES, shadow_bytes)
 					var groups := ceili(shadow_texture_resolution / 8.0)
 					if render:
 						var list := rd.compute_list_begin()
-						rd.compute_list_bind_compute_pipeline(list, _pipeline(shadow_pipelines, layer_count, shadow_shader, layer_count))
+						rd.compute_list_bind_compute_pipeline(list, _pipeline(shadow_pipelines, layer_count + (MAX_LAYERS + 1) * int(lifted), density_shader, layer_count))
 						rd.compute_list_bind_uniform_set(list, shadow_sets[1 + shadow_key if keyed else 0], 0)
 						rd.compute_list_dispatch(list, groups, groups, 1)
 						rd.compute_list_end()
 					if keyed && shadows_active:
-						# The latest key's weight goes from 1 / interval after it's rendered to 1 when the
-						# next one is due; with only one key so far it's that one.
+						# Latest key's weight ramps from 1 / interval to 1 when the next is due (1 with one key).
 						var latest_weight := minf(float(shadow_age + 1) / cloud_shadow_update_interval, 1.0) if shadow_keys_ready == 2 else 1.0
 						push_bytes.encode_float(0, latest_weight if shadow_key == 1 else 1.0 - latest_weight)
 						var list := rd.compute_list_begin()
@@ -2214,22 +2613,30 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 						rd.compute_list_dispatch(list, groups, groups, 1)
 						rd.compute_list_end()
 					if shadows_active && projector:
-						# Blitting into the DrawableTexture2D is what makes Godot copy it into the decal
-						# atlas (where projectors are sampled from) again; a texture written by compute
-						# never is. Called by name: older engines have no drawable blit.
+						# Only a blit into the DrawableTexture2D makes Godot re-copy it into the decal atlas
+						# (where projectors sample); compute writes never do. Called by name: older engines lack it.
 						if shadow_source == null:
 							shadow_source = Texture2DRD.new()
 						if shadow_source.texture_rd_rid != shadow_texture:
 							shadow_source.texture_rd_rid = shadow_texture
+						# The map repeats every extent; the blit takes the window around shadow_projector_center
+						# (r, g: shift in texels / resolution, b: edge fade start, a: 1 = windowed).
+						var blit_params := Color(0.0, 0.0, 1.0, 0.0)
+						if shadow_projector_windowed:
+							var resolution := shadow_projector_size.x
+							var shift := Vector2i((shadow_projector_center * resolution / shadow_extent).round())
+							blit_params = Color(float(posmod(shift.x, resolution)) / resolution, float(posmod(-shift.y, resolution)) / resolution,
+								cloud_shadow_edge_fade, 1.0)
 						RenderingServer.call(&"texture_drawable_blit_rect", [shadow_projector], Rect2i(Vector2i.ZERO, shadow_projector_size),
-							shadow_blit_material, Color.WHITE, [shadow_source.get_rid()], 0)
+							shadow_blit_material, blit_params, [shadow_source.get_rid()], 0)
 
 			if first_viewport:
-				_update_skybox(cam_transform.origin, sun_direction, background_rid, [noise_rid, profile_rid, coverage_rid, curl_rid], layer_count)
+				var skybox_origin := Vector3(cam_transform.origin.x, skybox_height, cam_transform.origin.z) if skybox_fixed_height else cam_transform.origin
+				_update_skybox(skybox_origin, sun_direction, background_rid, [noise_rid, profile_rid, coverage_rid, curl_rid], layer_count, heightmap_rid)
 				rd.capture_timestamp("Render Sunshine Clouds Views")
 
 			# Up to MAX_SAMPLE_POINTS queued points (w = 0, the shader writes the density there).
-			if !positionQuerying && !positionResetting && !positionQueries.is_empty() && sample_shader.is_valid():
+			if !positionQuerying && !positionResetting && !positionQueries.is_empty() && points_shader.is_valid():
 				positionQuerying = true
 				position_query_mutex.lock()
 				positionQueriesEncoded = mini(positionQueries.size(), MAX_SAMPLE_POINTS)
@@ -2240,14 +2647,13 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 				rd.buffer_update(point_sample_data_buffer, 0, SAMPLE_BUFFER_BYTES, sample_bytes)
 				push_bytes.encode_s32(0, positionQueriesEncoded)
 				var list := rd.compute_list_begin()
-				rd.compute_list_bind_compute_pipeline(list, _pipeline(sample_pipelines, layer_count, sample_shader, layer_count))
+				rd.compute_list_bind_compute_pipeline(list, _pipeline(sample_pipelines, layer_count + (MAX_LAYERS + 1) * int(lifted), points_shader, layer_count))
 				rd.compute_list_bind_uniform_set(list, sample_set, 0)
 				rd.compute_list_set_push_constant(list, push_bytes, push_bytes.size())
 				rd.compute_list_dispatch(list, 1, 1, 1)
 				rd.compute_list_end()
 
-		# Rebuild the view's uniform sets only when something they bind changed or the rendering
-		# device dropped them (a bound resource was freed).
+		# Rebuild the view's uniform sets only when a binding changed or the device dropped them (resource freed).
 		var base := view * SET_INPUT_COUNT
 		var inputs_changed := _set_input(state.set_inputs, base, color_layer)
 		inputs_changed = _set_input(state.set_inputs, base + 1, depth_layer) || inputs_changed
@@ -2257,9 +2663,11 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		inputs_changed = _set_input(state.set_inputs, base + 5, curl_rid) || inputs_changed
 		inputs_changed = _set_input(state.set_inputs, base + 6, shadow_texture) || inputs_changed
 		inputs_changed = _set_input(state.set_inputs, base + 7, background_rid) || inputs_changed
+		inputs_changed = _set_input(state.set_inputs, base + 8, heightmap_rid) || inputs_changed
 		for i in VIEW_TEXTURES:
 			view_textures[i] = buffers.get_texture_slice(BUFFERS_CONTEXT, VIEW_TEXTURE_NAMES[i], view, 0, 1, 1)
-			inputs_changed = _set_input(state.set_inputs, base + 8 + i, view_textures[i]) || inputs_changed
+			inputs_changed = _set_input(state.set_inputs, base + 9 + i, view_textures[i]) || inputs_changed
+		var raymarch_shader := (heightmap_shaders[int(msaa)] if lifted else (raymarch_msaa_shader if msaa else shader))
 		if inputs_changed \
 				|| !rd.uniform_set_is_valid(state.raymarch_sets[view * 2]) || !rd.uniform_set_is_valid(state.raymarch_sets[view * 2 + 1]) \
 				|| !rd.uniform_set_is_valid(state.resolve_sets[view * 2]) || !rd.uniform_set_is_valid(state.resolve_sets[view * 2 + 1]):
@@ -2270,12 +2678,12 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 			var raymarch_b_texture := view_textures[3]
 			var atmosphere_uniform := _uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 9, [atmosphere_buffer])
 			var transmittance_uniform := _uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, [lut_sampler, transmittance_texture])
-			# The resolve writes the histories of the frame's parity and reads the other's, as does
-			# the raymarch for the texels interlacing reprojects.
+			# The resolve writes this parity's histories and reads the other's, as does the raymarch for
+			# interlace-reprojected texels.
 			for set_parity in 2:
 				var history := view_textures[1 - set_parity]
 				var history_b := view_textures[5 - set_parity]
-				state.raymarch_sets[view * 2 + set_parity] = UniformSetCacheRD.get_cache(raymarch_msaa_shader if msaa else shader, 0, [
+				var raymarch_uniforms : Array[RDUniform] = [
 					depth,
 					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [noise_sampler, noise_rid]),
 					params_uniform,
@@ -2291,9 +2699,12 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 17, [nearest_sampler, history_b]),
 					_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 26, [lights_buffer]),
 					_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 27, [raymarch_b_texture]),
-					_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 34, [empty_space_buffer]),
-					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 35, [nearest_sampler, empty_space_texture]),
-				])
+					_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 36, [empty_space_buffer]),
+					_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 37, [nearest_sampler, empty_space_texture]),
+				]
+				if lifted:
+					raymarch_uniforms.append_array(_heightmap_uniforms(heightmap_rid))
+				state.raymarch_sets[view * 2 + set_parity] = UniformSetCacheRD.get_cache(raymarch_shader, 0, raymarch_uniforms)
 				var resolve_uniforms : Array[RDUniform] = [
 					depth,
 					params_uniform,
@@ -2323,11 +2734,9 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		rd.capture_timestamp("Sunshine Clouds Raymarch")
 		var list := rd.compute_list_begin()
 		var raymarch_set := state.raymarch_sets[view * 2 + parity]
-		var raymarch_shader := raymarch_msaa_shader if msaa else shader
-		var raymarch_base := (MAX_LAYERS + 1) * 3 * int(msaa) + layer_count * 3
+		var raymarch_base := (MAX_LAYERS + 1) * 3 * (int(msaa) + 2 * int(lifted)) + layer_count * 3
 		if interlace > 1 && history_valid:
-			# The texels traced this frame, then the reprojected rest (INTERLACE_PASS 1 and 2), each
-			# 4x4 tile's as a block of threads.
+			# Traced texels, then the reprojected rest (INTERLACE_PASS 1 and 2), each 4x4 tile as a thread block.
 			var tiles := Vector2i(ceili(size.x / (4.0 * raymarch_resolution)), ceili(size.y / (4.0 * raymarch_resolution)))
 			var per_tile := 16 / interlace
 			for interlace_pass in 2:
@@ -2344,8 +2753,8 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 
 		rd.capture_timestamp("Sunshine Clouds Resolve")
 		list = rd.compute_list_begin()
-		rd.compute_list_bind_compute_pipeline(list, _pipeline(resolve_pipelines, int(atmosphere_enabled) + 2 * int(msaa),
-			resolve_msaa_shader if msaa else resolve_shader, atmosphere_enabled))
+		rd.compute_list_bind_compute_pipeline(list, _pipeline(resolve_pipelines, int(atmosphere_enabled) + 2 * int(msaa) + 4 * int(atmosphere_glow_shadows),
+			resolve_msaa_shader if msaa else resolve_shader, atmosphere_enabled, atmosphere_glow_shadows))
 		rd.compute_list_bind_uniform_set(list, state.resolve_sets[view * 2 + parity], 0)
 		rd.compute_list_dispatch(list, ceili(size.x / 8.0), ceili(size.y / 8.0), 1)
 		rd.compute_list_end()
@@ -2353,6 +2762,10 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 		if msaa:
 			rd.capture_timestamp("Sunshine Clouds MSAA Composite")
 			_msaa_composite(color_layer, msaa_near, msaa_far)
+
+		if reflect && view == 0:
+			rd.capture_timestamp("Sunshine Clouds Reflection")
+			_write_reflection(color_layer, depth_layer, msaa, size, projection.inverse())
 
 		if history_valid:
 			state.prev_view_projections[view] = view_projection
@@ -2364,9 +2777,8 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 	rd.capture_timestamp("<Sunshine Clouds")
 
 
-## Blends the resolve's changes (msaa_near, msaa_far: colour * a + b per surface) into the
-## multisampled colour color_msaa through SunshineClouds3MsaaComposite.glsl, a sample at a time:
-## times a, then plus b, of the sample's surface (msaa_near's w).
+## Blends the resolve's per-surface changes (msaa_near, msaa_far: colour * a + b) into color_msaa
+## via SunshineClouds3MsaaComposite.glsl per sample, using the sample's surface (msaa_near's w).
 func _msaa_composite(color_msaa : RID, msaa_near : RID, msaa_far : RID) -> void:
 	var framebuffer := FramebufferCacheRD.get_cache_multipass([color_msaa], [], 1)
 	var samples := rd.texture_get_format(color_msaa).samples
@@ -2379,8 +2791,7 @@ func _msaa_composite(color_msaa : RID, msaa_near : RID, msaa_far : RID) -> void:
 		add_constant.constant_id = 0
 		add_constant.value = add == 1
 		var multisample := RDPipelineMultisampleState.new()
-		# The shader reads gl_SampleID, which shades it per sample (the D3D12 driver rejects
-		# enable_sample_shading).
+		# The shader reads gl_SampleID to force per-sample shading (D3D12 rejects enable_sample_shading).
 		multisample.sample_count = samples
 		# Colour times the source, or plus it; the scene's alpha stays.
 		var attachment := RDPipelineColorBlendStateAttachment.new()
@@ -2409,18 +2820,18 @@ func _msaa_composite(color_msaa : RID, msaa_near : RID, msaa_far : RID) -> void:
 	rd.draw_list_end()
 
 
-## The skybox panorama, as the shadow map: rendered every skybox_update_interval frames into its
-## two keys in turn and blended into skybox_texture every frame (straight into it at an interval of
-## 1), and again at once when the sun, the camera height or the settings jump. While the sun, the
-## camera height, the clouds (wind, shapes) and the lights stay put it isn't rendered or blended at
-## all.
-## Rendered only while a driver asks for it (request_skybox()); its textures are kept when
-## the driver stops asking (a paused game), as its environment may still be showing them.
-func _update_skybox(camera_position : Vector3, sun_direction : Vector3, background_rid : RID, density_rids : Array[RID], layer_count : int) -> void:
+## Skybox panorama, keyed like the shadow map: rendered every skybox_update_interval frames into two
+## keys in turn and blended into skybox_texture (directly at interval 1), and at once when the sun,
+## camera height or settings jump. Idle while sun, camera height, clouds and lights stay put.
+## Only rendered while a driver calls request_skybox(); textures are kept when it stops (a paused
+## game), as its environment may still show them.
+func _update_skybox(camera_position : Vector3, sun_direction : Vector3, background_rid : RID, density_rids : Array[RID], layer_count : int,
+		heightmap_rid : RID) -> void:
+	var lifted := heightmap_rid.is_valid()
+	var sky_shader := heightmap_shaders[3] if lifted else skybox_shader
 	var enabled := skybox_enabled && atmosphere_enabled && skybox_requested_msec >= 0
-	# Once asked for, the textures stay while it's off too: a driver's Sky samples them until it lets
-	# go (a frame later, or once a paused game resumes), and a freed one breaks its material. Replaced
-	# ones are retired, which leaves the driver frames to move to the new one.
+	# Once requested, the textures persist while off: a driver's Sky samples them until it lets go (a frame
+	# later, or when a paused game resumes), and freeing one breaks its material. Replaced ones are retired.
 	var size := Vector2i(skybox_resolution, skybox_resolution / 2) if skybox_requested_msec >= 0 else Vector2i.ZERO
 	var use_keys := size != Vector2i.ZERO && skybox_update_interval > 1
 	if size != skybox_texture_size || use_keys != skybox_keys[0].is_valid():
@@ -2451,7 +2862,7 @@ func _update_skybox(camera_position : Vector3, sun_direction : Vector3, backgrou
 		# Rendered afresh when it's back on.
 		skybox_keys_ready = 0
 		return
-	if Time.get_ticks_msec() - skybox_requested_msec >= 500: # How long a request_skybox() keeps the skybox updating (ms). 250-1000: long enough to cover a few update intervals.
+	if Time.get_ticks_msec() - skybox_requested_msec >= 500: # How long a request_skybox() keeps it updating (ms). 250-1000: enough to cover a few update intervals.
 		return
 
 	var inputs_changed := _set_input(skybox_set_inputs, 0, skybox_texture)
@@ -2459,6 +2870,7 @@ func _update_skybox(camera_position : Vector3, sun_direction : Vector3, backgrou
 	inputs_changed = _set_input(skybox_set_inputs, 2, background_rid) || inputs_changed
 	for i in density_rids.size():
 		inputs_changed = _set_input(skybox_set_inputs, 3 + i, density_rids[i]) || inputs_changed
+	inputs_changed = _set_input(skybox_set_inputs, 7, heightmap_rid) || inputs_changed
 	if inputs_changed || !rd.uniform_set_is_valid(skybox_sets[0]) || (use_keys && !rd.uniform_set_is_valid(skybox_blend_set)):
 		# Binding 1 is SunshineClouds3Common.glslinc's depth, which the skybox render doesn't read.
 		var uniforms : Array[RDUniform] = [
@@ -2477,9 +2889,11 @@ func _update_skybox(camera_position : Vector3, sun_direction : Vector3, backgrou
 			_uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 29, [sky_buffer]),
 			_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 30, [background_sampler, background_rid]),
 		]
+		if lifted:
+			uniforms.append_array(_heightmap_uniforms(heightmap_rid))
 		for i in 3:
 			var target := skybox_texture if i == 0 else skybox_keys[i - 1]
-			skybox_sets[i] = UniformSetCacheRD.get_cache(skybox_shader, 0, uniforms + [
+			skybox_sets[i] = UniformSetCacheRD.get_cache(sky_shader, 0, uniforms + [
 				_uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, 31, [target]),
 			]) if target.is_valid() else RID()
 		if use_keys:
@@ -2495,13 +2909,16 @@ func _update_skybox(camera_position : Vector3, sun_direction : Vector3, backgrou
 	var camera_height := get_cloud_height(camera_position)
 	var camera_up := get_planet_up(camera_position)
 	var reset := skybox_keys_ready == 0 || absf(camera_height - skybox_key_camera_height) > 200.0 * cloud_scale \
-		|| sun_direction.dot(skybox_key_sun) < 0.9998 || camera_up.dot(skybox_key_up) < 0.9998 # 200.0: camera height change (m, times cloud_scale) since the last render that re-renders the skybox at once. 100-500: lower snaps sooner on big climbs, higher leans on the interval updates.
-	# Nothing it depends on changed since the last render: it stays as it is (so the editor, which
-	# only redraws on changes, can go idle).
+		|| sun_direction.dot(skybox_key_sun) < 0.9998 || camera_up.dot(skybox_key_up) < 0.9998 # 200.0: height change (m, times cloud_scale) that re-renders at once. 100-500: lower snaps sooner on big climbs.
+	# Unchanged since the last render: leave it, so the editor (which redraws only on changes) can idle.
 	var clouds_state := layers_bytes.slice(0, layer_count * LAYER_BYTES) if skybox_clouds else PackedByteArray()
+	if lifted && skybox_clouds:
+		# The heightmap's settings, texture and changes too.
+		clouds_state.append_array(heightmap_bytes)
+		clouds_state.append_array(var_to_bytes([heightmap_rid.get_id(), heightmap_version]))
 	var changed := absf(camera_height - skybox_key_camera_height) > 1.0 * cloud_scale || !sun_direction.is_equal_approx(skybox_key_sun) \
 		|| !camera_up.is_equal_approx(skybox_key_up) \
-		|| clouds_state != skybox_key_clouds || lights_version != skybox_key_lights # 1.0: camera height change (m, times cloud_scale) below which an otherwise unchanged skybox idles. 0.5-5: lower re-renders on tiny bobs, higher lets the horizon drift.
+		|| clouds_state != skybox_key_clouds || lights_version != skybox_key_lights # 1.0: height change (m, times cloud_scale) below which an unchanged skybox idles. 0.5-5: lower re-renders on tiny bobs, higher lets the horizon drift.
 	var groups := Vector2i(ceili(size.x / 8.0), ceili(size.y / 8.0))
 	if reset || (changed && (!use_keys || skybox_age >= skybox_update_interval)):
 		if use_keys:
@@ -2515,14 +2932,21 @@ func _update_skybox(camera_position : Vector3, sun_direction : Vector3, backgrou
 		skybox_key_lights = lights_version
 		skybox_blended = false
 		skybox_version += 1
+		if skybox_fixed_height:
+			# For this dispatch only: Params with the camera at camera_position (height and planet-centre offset).
+			var moved_params := params_bytes.duplicate()
+			moved_params.encode_float(64 + 52, camera_position.y)
+			_encode_vec4(moved_params, 208, camera_position - get_planet_center(), 1.0 if spherical_planet else 0.0)
+			rd.buffer_update(params_buffer, 0, PARAMS_BYTES, moved_params)
 		var list := rd.compute_list_begin()
-		rd.compute_list_bind_compute_pipeline(list, _pipeline(skybox_pipelines, layer_count, skybox_shader, layer_count))
+		rd.compute_list_bind_compute_pipeline(list, _pipeline(skybox_pipelines, layer_count + (MAX_LAYERS + 1) * int(lifted), sky_shader, layer_count))
 		rd.compute_list_bind_uniform_set(list, skybox_sets[1 + skybox_key if use_keys else 0], 0)
 		rd.compute_list_dispatch(list, groups.x, groups.y, 1)
 		rd.compute_list_end()
+		if skybox_fixed_height:
+			rd.buffer_update(params_buffer, 0, PARAMS_BYTES, params_bytes)
 	if use_keys && !skybox_blended:
-		# As the shadow map's: the latest key's weight goes from 1 / interval after it's rendered to 1
-		# when the next one is due; with only one key so far it's that one. Done once it's at 1.
+		# Weighted as the shadow map's keys; done once the latest key's weight reaches 1.
 		var latest_weight := minf(float(skybox_age + 1) / skybox_update_interval, 1.0) if skybox_keys_ready == 2 else 1.0
 		skybox_blended = latest_weight >= 1.0
 		skybox_version += 1
@@ -2535,8 +2959,7 @@ func _update_skybox(camera_position : Vector3, sun_direction : Vector3, backgrou
 		rd.compute_list_end()
 
 
-## Calls the batch's callables with (position, density), in the order they were added. As
-## SunshineClouds2's retrieve_position_queries().
+## Calls the batch's callables with (position, density) in order, as SunshineClouds2's retrieve_position_queries().
 func retrieve_position_queries(data : PackedByteArray):
 	position_query_mutex.lock()
 	var callables := positionQueryCallables.slice(0, positionQueriesEncoded)
