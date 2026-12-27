@@ -10,7 +10,7 @@ config_version=5
 
 [application]
 
-config/name="SunshineClouds3"
+config/name="SunshineSDF"
 config/features=PackedStringArray("4.8", "Forward Plus")
 config/icon="res://icon.svg"
 
@@ -21,7 +21,7 @@ window/stretch/aspect="expand"
 
 [editor_plugins]
 
-enabled=PackedStringArray("res://addons/SunshineClouds3/plugin.cfg")
+enabled=PackedStringArray("res://addons/SunshineSDF/plugin.cfg")
 
 [gui]
 
@@ -42,7 +42,7 @@ lights_and_shadows/multi_bounce_occlusion/enabled=true
 
 [shader_globals]
 
-sunshine_clouds_reflection={
+sunshine_sdf_reflection={
 "type": "sampler2D",
 "value": ""
 }

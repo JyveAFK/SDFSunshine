@@ -1,19 +1,19 @@
-[gd_scene format=3 uid="uid://mqa73310jdul"]
+[gd_scene format=3 uid="uid://qb6gtp42ak3m"]
 
-[ext_resource type="NoiseTexture3D" uid="uid://d3gmnswewxfoc" path="res://addons/SunshineClouds3/Compute/NoiseTextures/CompositePerlin.tres" id="1_svejp"]
-[ext_resource type="NoiseTexture3D" uid="uid://bw2f0gntu1x75" path="res://addons/SunshineClouds3/Compute/NoiseTextures/CompositePerlinWorley.tres" id="2_36gju"]
-[ext_resource type="NoiseTexture3D" uid="uid://b2cm35s7bqp3a" path="res://addons/SunshineClouds3/Compute/NoiseTextures/CompositeWorleyA.tres" id="3_tql22"]
-[ext_resource type="NoiseTexture3D" uid="uid://3nkxrfkyfs4m" path="res://addons/SunshineClouds3/Compute/NoiseTextures/CompositeWorleyB.tres" id="4_jbdfk"]
-[ext_resource type="NoiseTexture3D" uid="uid://cn0ug7o5vleqk" path="res://addons/SunshineClouds3/Compute/NoiseTextures/CompositeWorleyG.tres" id="5_4gl14"]
-[ext_resource type="Texture2D" uid="uid://baxkddadw7emi" path="res://addons/SunshineClouds3/Compute/NoiseTextures/CoverageNoise.tres" id="6_5g7v7"]
-[ext_resource type="CompressedTexture3D" uid="uid://ceqyx438urppv" path="res://addons/SunshineClouds3/Compute/NoiseTextures/curl_noise_packed.png" id="7_i1g04"]
-[ext_resource type="Script" uid="uid://cnh5toiuralja" path="res://addons/SunshineClouds3/Resources/CloudLayer.gd" id="8_y4qkf"]
-[ext_resource type="ImageTexture3D" uid="uid://c8p758oj63aqx" path="res://addons/SunshineClouds3/Compute/NoiseTextures/NoiseComposite.res" id="9_oncxo"]
-[ext_resource type="Script" uid="uid://c7hwen2bl73wi" path="res://addons/SunshineClouds3/SunshineClouds3.gd" id="10_hu8bq"]
-[ext_resource type="Script" uid="uid://ciwtkox7cf2er" path="res://addons/SunshineClouds3/SunshineClouds3Driver.gd" id="11_l07pr"]
-[ext_resource type="Script" uid="uid://cg2nybl8tbgrp" path="res://addons/SunshineClouds3/Resources/CloudDirectionalLightSettings.gd" id="12_vtas4"]
-[ext_resource type="Script" uid="uid://djgbllsd1m6ar" path="res://addons/SunshineClouds3/Resources/CloudEffectorSettings.gd" id="13_36gju"]
-[ext_resource type="Shader" uid="uid://cggqpeec0dipi" path="res://addons/SunshineClouds3/Resources/Shaders/SunshineClouds3SSR.gdshader" id="14_tql22"]
+[ext_resource type="NoiseTexture3D" uid="uid://r8dmmtqa3sce" path="res://addons/SunshineSDF/Compute/NoiseTextures/CompositePerlin.tres" id="1_svejp"]
+[ext_resource type="NoiseTexture3D" uid="uid://ivltg3w56f73" path="res://addons/SunshineSDF/Compute/NoiseTextures/CompositePerlinWorley.tres" id="2_36gju"]
+[ext_resource type="NoiseTexture3D" uid="uid://wpyriyttvi0u" path="res://addons/SunshineSDF/Compute/NoiseTextures/CompositeWorleyA.tres" id="3_tql22"]
+[ext_resource type="NoiseTexture3D" uid="uid://lvn85v8f8nc6" path="res://addons/SunshineSDF/Compute/NoiseTextures/CompositeWorleyB.tres" id="4_jbdfk"]
+[ext_resource type="NoiseTexture3D" uid="uid://r03u2sb1ol2s" path="res://addons/SunshineSDF/Compute/NoiseTextures/CompositeWorleyG.tres" id="5_4gl14"]
+[ext_resource type="Texture2D" uid="uid://f5gsgoof3jdy" path="res://addons/SunshineSDF/Compute/NoiseTextures/CoverageNoise.tres" id="6_5g7v7"]
+[ext_resource type="CompressedTexture3D" uid="uid://jrcxi2htnlmc" path="res://addons/SunshineSDF/Compute/NoiseTextures/curl_noise_packed.png" id="7_i1g04"]
+[ext_resource type="Script" uid="uid://rfpaktugfaan" path="res://addons/SunshineSDF/Resources/SunshineSDFCloudLayer.gd" id="8_y4qkf"]
+[ext_resource type="ImageTexture3D" uid="uid://f3igyoy7qakg" path="res://addons/SunshineSDF/Compute/NoiseTextures/NoiseComposite.res" id="9_oncxo"]
+[ext_resource type="Script" uid="uid://yt6ya0hw1044" path="res://addons/SunshineSDF/SunshineSDF.gd" id="10_hu8bq"]
+[ext_resource type="Script" uid="uid://mommdki8mai8" path="res://addons/SunshineSDF/SunshineSDFDriver.gd" id="11_l07pr"]
+[ext_resource type="Script" uid="uid://jxsuhs1wdckt" path="res://addons/SunshineSDF/Resources/SunshineSDFDirectionalLightSettings.gd" id="12_vtas4"]
+[ext_resource type="Script" uid="uid://lrrebhfvjrhb" path="res://addons/SunshineSDF/Resources/SunshineSDFEffectorSettings.gd" id="13_36gju"]
+[ext_resource type="Shader" uid="uid://kdf1gqael3to" path="res://addons/SunshineSDF/Resources/Shaders/SunshineSDFSSR.gdshader" id="14_tql22"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_bej8n"]
 sky_horizon_color = Color(0.66224277, 0.6717428, 0.6867428, 1)
@@ -112,7 +112,7 @@ light_color = Color(0.8535451, 0.6945261, 0.49759603, 1)
 shadow_enabled = true
 directional_shadow_max_distance = 10000.0
 
-[node name="SunshineClouds3Driver" type="Node" parent="." unique_id=1159558276 node_paths=PackedStringArray("world_environment")]
+[node name="SunshineSDFDriver" type="Node" parent="." unique_id=1159558276 node_paths=PackedStringArray("world_environment")]
 script = ExtResource("11_l07pr")
 clouds_resource = SubResource("CompositorEffect_4gl14")
 world_environment = NodePath("../WorldEnvironment")
