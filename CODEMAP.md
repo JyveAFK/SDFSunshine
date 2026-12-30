@@ -1,6 +1,6 @@
 # Code map
 
-A Godot 4.8 (Forward+) addon that raymarches volumetric clouds. All the code is in `addons/SunshineSDF/`; the rest of the repo is a small project for opening the demo scenes. The [README](README.md) covers installing, how this differs from the original SunshineClouds3, and how the names map to it.
+A Godot 4.8 (Forward+) addon that raymarches volumetric clouds, in `addons/SunshineSDF/`, and a small standalone one with only its sky, sun and haze, in `addons/SunshineAtmosphere/`. The rest of the repo is a small project for opening the demo scenes. Everything below is about the clouds, except the section on the standalone atmosphere. The [README](README.md) covers installing, how this differs from the original SunshineClouds3, and how the names map to it.
 
 ## How it fits together
 
@@ -44,6 +44,14 @@ A Godot 4.8 (Forward+) addon that raymarches volumetric clouds. All the code is 
 `addons/SunshineSDF/Resources/Shaders/`
 - `SunshineSDFSkybox.gdshader`, `SunshineSDFShadowBlit.gdshader`: used by the driver for the sky and the shadow projector.
 - `SunshineSDFSSR.gdshader`: a basic reflective surface material, used in `demo.tscn`. `SunshineSDFGlassUI.gdshader`: frosted glass for UI. Both are optional.
+
+## Standalone atmosphere
+
+`addons/SunshineAtmosphere/` shares no files with the clouds, so it can be copied to other projects by itself.
+- `SunshineAtmosphere.gd`: the whole effect, a `CompositorEffect`. The main thread half finds the sun, colours its light and swaps in the sky; the render thread half fills the lookup textures (`_build_tables()`) and draws each frame (`_render_callback()`). It also holds the small sky and MSAA shaders.
+- `SunshineAtmosphere.glsl`: every compute pass, with a cut down copy of Bruneton's model. `haze()` and `sky()` make the look.
+- The `Atmosphere` and `View` blocks in the shader are filled by byte offset in `_encode_atmosphere()` and `_encode_view()`. Change both sides together.
+- It's a copy, so a fix to the clouds' atmosphere (`SunshineSDFSky.glslinc`, `Compute/atmosphere/`) may be needed here too.
 
 ## Keep in step
 

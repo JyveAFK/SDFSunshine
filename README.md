@@ -12,6 +12,16 @@ Needs Godot 4.8 and the Forward+ renderer.
 
 The original's [README](https://github.com/Bonkahe/SunshineClouds3#readme) explains the settings, screen-space reflections, terrain heightmaps and cloud shadows. They work the same here, under the names below. `demo.tscn` and `demo_spherical.tscn` are the original's example scenes; open them in the editor, as they have no camera.
 
+## Just the atmosphere
+
+`addons/SunshineAtmosphere` is a standalone addon with only the sky, sun and distance haze, without the clouds. It needs nothing else from this repository.
+
+1. Copy `addons/SunshineAtmosphere` into your project. Any folder works, if its files stay together.
+2. On your scene's `WorldEnvironment`, add a `Compositor`, and a new `SunshineAtmosphere` to its Compositor Effects.
+3. Add a `DirectionalLight3D` as the sun, and rotate it to change the time of day.
+
+It sets the light's colour to match the sky (turn off **Bol Color Sunlight** to stop that), and uses its sky for reflections and ambient light (**Bol Replace Sky**). With several directional lights, put the sun in the `atmosphere_sun` group. Don't use it together with SunshineSDF, which already draws the same atmosphere.
+
 ## What's different from the original
 
 **New**
@@ -52,4 +62,5 @@ Scenes made with SunshineClouds3 keep using it. They aren't converted automatica
 
 - SunshineClouds3 is under the MIT License, Copyright (c) 2025 David House: `addons/SunshineSDF/LICENSE.txt`.
 - The atmosphere code is under Eric Bruneton's BSD licence: `addons/SunshineSDF/Compute/atmosphere/LICENSE.txt`.
+- `addons/SunshineAtmosphere` is made from both: `addons/SunshineAtmosphere/LICENSE.txt`.
 - The changes in this repository are under the MIT License: `LICENSE`.
