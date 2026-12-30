@@ -20,7 +20,7 @@ The original's [README](https://github.com/Bonkahe/SunshineClouds3#readme) expla
 2. On your scene's `WorldEnvironment`, add a `Compositor`, and a new `SunshineAtmosphere` to its Compositor Effects.
 3. Add a `DirectionalLight3D` as the sun, and rotate it to change the time of day.
 
-It sets the light's colour to match the sky (turn off **Color Sunlight** to stop that), and uses its sky for reflections and ambient light (**Replace Sky**). With several directional lights, put the sun in the `atmosphere_sun` group. Don't use it together with SunshineSDF, which already draws the same atmosphere.
+It sets the light's colour to match the sky (turn off **Bol Color Sunlight** to stop that), and uses its sky for reflections and ambient light (**Bol Replace Sky**). With several directional lights, put the sun in the `atmosphere_sun` group. Don't use it together with SunshineSDF, which already draws the same atmosphere.
 
 ## What's different from the original
 
