@@ -97,6 +97,14 @@ const SET_INPUT_COUNT := 9 + VIEW_TEXTURES
 		invert_clouds = value
 		# The shadow map shows it at once too (the skybox follows the layers already).
 		shadow_keys_ready = 0
+## Draws the clouds after transparent materials instead of before them. Turn it on where water is
+## transparent, or lakes and sea show through clouds seen from above. The water gets haze too. Transparent
+## things have no depth here, so clouds and haze behind glass or particles are then drawn over them.
+@export var draw_after_transparent : bool = false:
+	set(value):
+		draw_after_transparent = value
+		effect_callback_type = CompositorEffect.EFFECT_CALLBACK_TYPE_POST_TRANSPARENT if value \
+			else CompositorEffect.EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT
 @export_subgroup("Advanced")
 ## Used for the resolution of the profile definition, as those curves for each layer are baked into a gradient texture, this is the resolution of that texture.
 @export_range(2, 1024, 1) var profile_resolution : int = 64:
@@ -2074,7 +2082,7 @@ func _transmittance_to_top(r : float, mu : float) -> Vector3:
 	return Vector3(exp(-optical_depth.x), exp(-optical_depth.y), exp(-optical_depth.z))
 
 
-func _render_callback(_callback_type : int, render_data : RenderData) -> void:
+func _render_callback(callback_type : int, render_data : RenderData) -> void:
 	if !shader.is_valid() || noise_texture == null || profile_texture == null:
 		return
 	# Invalid while a NoiseTexture3D is still generating.
@@ -2139,8 +2147,12 @@ func _render_callback(_callback_type : int, render_data : RenderData) -> void:
 	# the colour over anything written to the resolved texture (and averages depth). So the raymarch and
 	# resolve run msaa versions reading multisampled depth, and the resolve stores its colour changes per
 	# surface (msaa_near, msaa_far) for SunshineSDFMsaaComposite.glsl to blend in per sample.
-	var msaa := buffers.get_msaa_3d() != RenderingServer.VIEWPORT_MSAA_DISABLED
-	if buffers.has_texture(BUFFERS_CONTEXT, &"raymarch") && buffers.get_texture_slice_size(BUFFERS_CONTEXT, &"raymarch", 0) != raymarch_size:
+	# After the transparent pass (draw_after_transparent) it's resolved already, so the plain versions run.
+	var msaa := buffers.get_msaa_3d() != RenderingServer.VIEWPORT_MSAA_DISABLED \
+		&& callback_type != CompositorEffect.EFFECT_CALLBACK_TYPE_POST_TRANSPARENT
+	# Also made again when draw_after_transparent is turned off, as msaa_near and msaa_far are then missing.
+	if buffers.has_texture(BUFFERS_CONTEXT, &"raymarch") && (buffers.get_texture_slice_size(BUFFERS_CONTEXT, &"raymarch", 0) != raymarch_size \
+			|| (msaa && !buffers.has_texture(BUFFERS_CONTEXT, &"msaa_near"))):
 		buffers.clear_context(BUFFERS_CONTEXT)
 	# Turning MSAA on or off reconfigures the buffers, which frees these textures.
 	if !buffers.has_texture(BUFFERS_CONTEXT, &"raymarch"):

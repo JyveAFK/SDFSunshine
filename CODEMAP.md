@@ -6,7 +6,7 @@ A Godot 4.8 (Forward+) addon that raymarches volumetric clouds, in `addons/Sunsh
 
 - **`SunshineSDF`** is a `CompositorEffect` that draws the clouds. It holds the settings and the GPU resources, and runs the compute shaders.
 - **`SunshineSDFDriver`** is a scene node that feeds the effect every frame: lights, effectors and wind. It also puts the effect's skybox and shadow map onto the scene.
-- **Frame order**, in `_render_callback()`, before transparent objects are drawn: atmosphere tables (only after a change), empty space map, shadow map, skybox, queued density samples, raymarch, resolve (accumulates and composites), MSAA composite (3D MSAA only), reflection image (if on).
+- **Frame order**, in `_render_callback()`, before transparent objects are drawn (after them with `draw_after_transparent`, on the resolved picture, so without the MSAA versions): atmosphere tables (only after a change), empty space map, shadow map, skybox, queued density samples, raymarch, resolve (accumulates and composites), MSAA composite (3D MSAA only), reflection image (if on).
 - The editor scripts only add an inspector, gizmos and a setup menu.
 
 ## Scripts
