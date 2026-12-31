@@ -26,6 +26,7 @@ It sets the light's colour to match the sky (turn off **Bol Color Sunlight** to 
 
 **New**
 - **Empty Space Skipping** (on the main effect, on by default): a map of distances to the nearest possible cloud, kept around the camera. Rays jump through clear air and take the usual steps near cloud, so the clouds look the same. It helps most among scattered clouds and makes little difference in dense skies. It turns itself off with Spherical Planet or a terrain heightmap.
+- **Draw After Transparent** (on the main effect, off by default): turn it on if your water is transparent, or lakes and sea show through clouds seen from above. Clouds and haze are then also drawn over glass and particles in front of them.
 - **Invert Clouds**: the flat base sits at the top of each layer and the cloud hangs down from it.
 - **Capsule effectors**, as well as spheres.
 - **Negative omni lights** darken cloud down to black, without affecting cloud behind it.
